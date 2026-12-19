@@ -4,6 +4,7 @@
 .DS_Store
 .idea/
 .vscode/
+test*
 
 # Unignore directories
 !AlpacaSDK/
@@ -19,9 +20,11 @@ data/
 new/
 base/
 trade_by_tic/
+Test/
 
 # Include Python files
 !*.py
 !*.ipynb
 !*.txt
 !*.md
+

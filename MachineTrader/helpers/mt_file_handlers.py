@@ -52,13 +52,14 @@ class FileMan:
         """Create daily CSV file names for a strategy."""
         dir_name = FileMan._ensure_trailing_slash(dir_name)
         date_short = datetime.now(timezone).strftime("%Y%m%d")
-
+        blotter_path = f"{dir_name}{strategy_name}_blotter_{date_short}.csv"
         return {
             "state_file": f"{dir_name}state_{strategy_name}_{date_short}.csv",
-            "submits_file": f"{dir_name}submits_{strategy_name}_{date_short}.csv",
-            "fills_file": f"{dir_name}fills_{strategy_name}_{date_short}.csv",
-            "canceled_file": f"{dir_name}canceled_{strategy_name}_{date_short}.csv",
+            "submits_file": blotter_path,
+            "fills_file": blotter_path,
+            "canceled_file": blotter_path,
             "error_file": f"{dir_name}error_{strategy_name}_{date_short}.csv",
+            "blotter_file": blotter_path,
         }
 
     @classmethod

@@ -8,7 +8,7 @@ The local websocket address is configured with ``TRADE_PROXY_URL``. Resolution
 order is:
 
 1. ``--listen-url`` CLI override,
-2. ``TRADE_PROXY_URL`` in ``--env-file``,
+2. ``TRADE_PROXY_URL`` in ``--config_file``,
 3. process environment ``TRADE_PROXY_URL``,
 4. fallback ``ws://127.0.0.1:8766``.
 
@@ -20,12 +20,12 @@ Example
 Use the env-file-defined confirmation fanout URL:
 
     python3 -m MachineTrader.confirm_stream_owner \
-        --env-file /Users/jerzy/Develop/trading/config/.env_proxy
+        --config_file /Users/jerzy/Develop/trading/config/.env_proxy
 
 Override it explicitly on the command line:
 
     python3 -m MachineTrader.confirm_stream_owner \
-        --env-file /Users/jerzy/Develop/trading/config/.env_proxy \
+        --config_file /Users/jerzy/Develop/trading/config/.env_proxy \
         --listen-url ws://127.0.0.1:8766
 """
 
@@ -39,13 +39,14 @@ from MachineTrader.helpers.confirmation_stream import (
     DEFAULT_CONFIRMATION_PROXY_URL,
     ConfirmationStreamOwner,
 )
+from MachineTrader.helpers.parse_args import add_config_file_argument
 
 DEFAULT_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Shared Alpaca trade-confirmation stream owner")
-    parser.add_argument("--env-file", default=str(DEFAULT_ENV_FILE), help="Environment file containing Alpaca trade credentials.")
+    add_config_file_argument(parser, default=DEFAULT_ENV_FILE, include_symbol_file=False)
     parser.add_argument(
         "--listen-url",
         default="",

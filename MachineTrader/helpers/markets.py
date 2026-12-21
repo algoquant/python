@@ -1,6 +1,6 @@
 """Market calendar/date helpers for trading strategies."""
 
-from datetime import date, time as dtime
+from datetime import date, datetime, time as dtime
 from zoneinfo import ZoneInfo
 
 import exchange_calendars as ecals
@@ -33,13 +33,15 @@ class Markets:
 
     def get_close_time(self, day: date) -> dtime:
         """Return scheduled market close in local timezone for a session date."""
+        close = self.get_session_close(day)
+        return close.time() if close is not None else dtime(16, 0)
+
+    def get_session_close(self, day: date) -> datetime | None:
+        """Return the timezone-aware exchange close, or None on a non-session day."""
         day_str = day.isoformat()
-        try:
-            session = self.calendar.schedule.loc[day_str]
-            close_utc = session["market_close"].to_pydatetime()
-            return close_utc.astimezone(self.tzone).time()
-        except KeyError:
-            return dtime(16, 0)
+        if not self.calendar.is_session(day_str):
+            return None
+        return self.calendar.session_close(day_str).to_pydatetime().astimezone(self.tzone)
 
     def is_trading_day(self, day: date) -> bool:
         """Return True when the exchange has a trading session on the given day."""

@@ -122,7 +122,10 @@ def merge_strategy_params_with_env(cli_params: dict[str, Any], env_file: str | N
         "message_file": ("MESSAGE_FILE", "STRATEGY_MESSAGE_FILE"),
         "eod_report_file": ("EOD_REPORT_FILE", "STRATEGY_EOD_REPORT_FILE"),
         "data_dir_name": ("DATA_DIR_NAME", "STRATEGY_DATA_DIR_NAME"),
-        "log_dir_name": ("LOG_DIR_NAME", "STRATEGY_LOG_DIR_NAME"),
+        "log_dir_name": (
+            "LOG_DIR", "STRATEGY_LOG_DIR",
+            "LOG_DIR_NAME", "STRATEGY_LOG_DIR_NAME",
+        ),
     }.items():
         raw = _pick(*keys)
         if raw is not None:
@@ -481,7 +484,7 @@ def resolve_pair_config(env_file: str) -> PairConfig:
     symbol1 = _normalize_symbol(get_env_text(env_values, "STRATEGY_SYMBOL1"))
     symbol2 = _normalize_symbol(get_env_text(env_values, "STRATEGY_SYMBOL2"))
     if not symbol1 or not symbol2:
-        raise ValueError("Missing STRATEGY_SYMBOL1/STRATEGY_SYMBOL2. Set them in --env-file.")
+        raise ValueError("Missing STRATEGY_SYMBOL1/STRATEGY_SYMBOL2. Set them in --config_file.")
     if symbol1 == symbol2:
         raise ValueError("STRATEGY_SYMBOL1 and STRATEGY_SYMBOL2 must be different symbols.")
     quantity1 = get_env_float(env_values, "STRATEGY_QUANTITY1")
@@ -559,7 +562,7 @@ def build_strategy_functions(
     strategy_specs: list[str] = []
 
     if args.strategy_bundle:
-        registry = importlib.import_module("strategy_registry")
+        registry = importlib.import_module("MachineTrader.helpers.strategy_registry")
         bundle_specs = registry.get_bundle_specs(args.strategy_bundle)
         strategy_specs.extend(bundle_specs)
 

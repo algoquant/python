@@ -8,37 +8,37 @@ from __future__ import annotations
 
 BUNDLES = {
     "core": [
-        "strat_bollinger_bars:bollinger_signal",
-        "strat_bollinger_bars_ema:bollinger_ema_signal",
-        "strat_tanaka:call_back",
+        "MachineTrader.strategies.strat_bollinger_bars:bollinger_signal",
+        "MachineTrader.strategies.strat_bollinger_bars_ema:bollinger_ema_signal",
+        "MachineTrader.strategies.strat_tanaka:call_back",
     ],
     "bollinger": [
-        "strat_bollinger_bars:bollinger_signal",
-        "strat_bollinger_bars_ema:bollinger_ema_signal",
+        "MachineTrader.strategies.strat_bollinger_bars:bollinger_signal",
+        "MachineTrader.strategies.strat_bollinger_bars_ema:bollinger_ema_signal",
     ],
     "tanaka": [
-        "strat_tanaka:call_back",
+        "MachineTrader.strategies.strat_tanaka:call_back",
     ],
     "momentum": [
-        "MachineTrader.strat_cross:call_back",
-        "MachineTrader.strat_ratchet:call_back",
-        "MachineTrader.strat_trend:call_back",
-        "MachineTrader.strat_trendpreopen:call_back",
-        "MachineTrader.strat_trendfromopen:call_back",
+        "MachineTrader.strategies.strat_cross:call_back",
+        "MachineTrader.strategies.strat_ratchet:call_back",
+        "MachineTrader.strategies.strat_trend:call_back",
+        "MachineTrader.strategies.strat_trendpreopen:call_back",
+        "MachineTrader.strategies.strat_trendfromopen:call_back",
     ],
     "momentum_trend": [
-        "MachineTrader.strat_trend:call_back",
-        "MachineTrader.strat_trendpreopen:call_back",
-        "MachineTrader.strat_trendfromopen:call_back",
+        "MachineTrader.strategies.strat_trend:call_back",
+        "MachineTrader.strategies.strat_trendpreopen:call_back",
+        "MachineTrader.strategies.strat_trendfromopen:call_back",
     ],
     "trendfromopen": [
-        "MachineTrader.strat_trendfromopen:call_back",
+        "MachineTrader.strategies.strat_trendfromopen:call_back",
     ],
     "all": [
-        "strat_bollinger_bars:bollinger_signal",
-        "strat_bollinger_bars_ema:bollinger_ema_signal",
-        "strat_tanaka:call_back",
-        "MachineTrader.strat_trendfromopen:call_back",
+        "MachineTrader.strategies.strat_bollinger_bars:bollinger_signal",
+        "MachineTrader.strategies.strat_bollinger_bars_ema:bollinger_ema_signal",
+        "MachineTrader.strategies.strat_tanaka:call_back",
+        "MachineTrader.strategies.strat_trendfromopen:call_back",
     ],
 }
 

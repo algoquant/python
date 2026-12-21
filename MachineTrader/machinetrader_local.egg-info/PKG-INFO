@@ -1,0 +1,10 @@
+Metadata-Version: 2.4
+Name: machinetrader-local
+Version: 0.1.0
+Summary: MachineTrader strategy, driver, and broker-integration package
+Requires-Python: >=3.10
+Requires-Dist: alpaca-py>=0.45.0
+Requires-Dist: numpy
+Requires-Dist: pandas
+Requires-Dist: python-dotenv
+Requires-Dist: websockets

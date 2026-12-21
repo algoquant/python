@@ -1,8 +1,35 @@
+"""Synchronize active Alpaca assets into a local MySQL equities table.
+
+This script requires mysql-connector-python, reads Alpaca trading settings
+from --config_file, and creates or updates rows in its hard-coded local
+database. Review the connection settings before running; this command modifies
+the database.
+
+Example::
+
+    python3 get_equities.py --config_file /path/to/config.env
+"""
+
 import os
 import sys
 import datetime
 import time
+
 import mysql.connector
+from alpaca.trading.enums import AssetBorrowStatus
+from dotenv import load_dotenv
+
+from MachineTrader.helpers.assets import fetch_active_assets
+from MachineTrader.helpers.parse_args import (
+    add_config_file_argument,
+    create_script_arg_parser,
+    parse_script_arguments,
+)
+
+parser = create_script_arg_parser(description="Sync Alpaca equities.")
+add_config_file_argument(parser, include_symbol_file=False, required=True)
+args = parse_script_arguments(parser)
+load_dotenv(args.env_file)
 con = mydb = mysql.connector.connect(user='root', password='waWWii21156!', host='127.0.0.1', database='pts')
 
 timestamp = int(time.time())
@@ -22,33 +49,27 @@ cursor.close()
 
 # Dan'Account 1
 
-os.environ["APCA_API_BASE_URL"] = "https://paper-api.alpaca.markets"
-os.environ["APCA_API_KEY_ID"] = "PKE0N5CPGCYMPKDG9H6U"
-os.environ["APCA_API_SECRET_KEY"] = "Fp9tzXDfvjxOFqWjxHGyGF4nCLW5kty3BBAQG3ZH"
-
-
-import alpaca_trade_api as tradeapi
-
-api = tradeapi.REST()
-
-import alpaca_trade_api as tradeapi
-
-api = tradeapi.REST()
-
 # Get a list of all active assets.
-active_assets = api.list_assets(status='active')
+active_assets = fetch_active_assets(
+	os.getenv("ALPACA_TRADE_KEY", ""),
+	os.getenv("ALPACA_TRADE_SECRET", ""),
+	os.getenv("ALPACA_BASE_URL", "https://paper-api.alpaca.markets"),
+)
 #print(active_assets)
 
 for asset in active_assets:
 	symbol = str(asset.symbol)
 	name = str(asset.name)
 	marginable = str(asset.marginable)
-	easy_to_borrow = str(asset.easy_to_borrow)
+	if asset.borrow_status is not None:
+		easy_to_borrow = str(asset.borrow_status == AssetBorrowStatus.EASY_TO_BORROW)
+	else:
+		easy_to_borrow = str(asset.easy_to_borrow)
 	tradeable = str(asset.tradable)
 	shortable = str(asset.shortable)
 	id = str(asset.id)
-	exchange = str(asset.exchange)
-	status = str(asset.status)
+	exchange = asset.exchange.value
+	status = asset.status.value
 
 	name = name.replace("'","")
 	

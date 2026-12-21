@@ -37,11 +37,11 @@ Signed trade amount convention:
 
 Example usage:
 - Single strategy callback:
-    python3 -m MachineTrader.master_driver SPY --strategy strat_bollinger:call_back
+    python3 -m MachineTrader.strategies.master_driver SPY --strategy MachineTrader.strategies.strat_bollinger:call_back
 
 - Single Bollinger strategy with extra parameters:
-    python3 -m MachineTrader.master_driver SPY \
-        --strategy strat_bollinger:call_back \
+    python3 -m MachineTrader.strategies.master_driver SPY \
+        --strategy MachineTrader.strategies.strat_bollinger:call_back \
         --start-time 07:00 \
         --end-time 18:00 \
         --alpha 0.9 \
@@ -51,44 +51,44 @@ Example usage:
         --take-profit-threshold 5.0
 
 - Single ratchet Bollinger strategy:
-    python3 -m MachineTrader.master_driver SPY \
-        --strategy strat_ratchet_single:call_back \
+    python3 -m MachineTrader.strategies.master_driver SPY \
+        --strategy MachineTrader.strategies.strat_ratchet_single:call_back \
         --start-time 07:00 \
         --end-time 18:00 \
         --alpha 0.9 \
         --vol-floor 0.5
 
 - Run strategy for multiple symbols:
-    python3 -m MachineTrader.master_driver SPY NVDA \
-        --strategy strat_bollinger:call_back
+    python3 -m MachineTrader.strategies.master_driver SPY NVDA \
+        --strategy MachineTrader.strategies.strat_bollinger:call_back
 
 - Bundle-based strategy selection:
-    python3 -m MachineTrader.master_driver SPY NVDA --strategy-bundle core
+    python3 -m MachineTrader.strategies.master_driver SPY NVDA --strategy-bundle core
 
 - Bundle plus explicit extra strategy:
-    python3 -m MachineTrader.master_driver SPY \
+    python3 -m MachineTrader.strategies.master_driver SPY \
         --strategy-bundle bollinger \
-        --strategy strat_tanaka:call_back
+        --strategy MachineTrader.strategies.strat_tanaka:call_back
 
 - Custom proxy URL and environment file:
-    python3 -m MachineTrader.master_driver SPY \
+    python3 -m MachineTrader.strategies.master_driver SPY \
         --strategy-bundle tanaka \
         --data-proxy-url ws://localhost:8765 \
-        --env-file /path/to/.env
+        --config_file /path/to/.env
 
 - Configure EOD flatten via environment variable:
     export STRATEGY_EOD_FLATTEN=true
-    python3 -m MachineTrader.master_driver SPY \
-        --strategy strat_ratchet_single:call_back
+    python3 -m MachineTrader.strategies.master_driver SPY \
+        --strategy MachineTrader.strategies.strat_ratchet_single:call_back
 
 - Configure EOD flatten at an exact end time via env file:
     cat > /tmp/strategy.env << 'EOF'
     STRATEGY_EOD_FLATTEN=true
     STRATEGY_END_TIME=15:45:00
     EOF
-    python3 -m MachineTrader.master_driver SPY \
-        --strategy strat_ratchet_single:call_back \
-        --env-file /tmp/strategy.env
+    python3 -m MachineTrader.strategies.master_driver SPY \
+        --strategy MachineTrader.strategies.strat_ratchet_single:call_back \
+        --config_file /tmp/strategy.env
 """
 
 from __future__ import annotations
@@ -102,12 +102,13 @@ import inspect
 import json
 import os
 import re
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
 import websockets
 from alpaca.trading.enums import OrderSide, TimeInForce
+from MachineTrader.helpers.parse_args import add_config_file_argument
 
 DEFAULT_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
@@ -924,6 +925,43 @@ class MasterDriver(CommonDriver):
     ):
         return _reporting_helpers.write_eod_report_if_needed(self, minute_key, account_snapshot, positions_snapshot)
 
+    def _eod_report_time(self, day: date) -> datetime | None:
+        close = self.trading_state.markets.get_session_close(day)
+        return close + timedelta(minutes=5) if close is not None else None
+
+    def _write_scheduled_eod_report_if_due(self, now: datetime) -> None:
+        now = now.astimezone(NY_TZ)
+        day_key = now.date().isoformat()
+        if day_key in self._eod_report_written_days:
+            return
+        report_time = self._eod_report_time(now.date())
+        if report_time is None or now < report_time:
+            return
+
+        minute_key = (now.year, now.month, now.day, now.hour, now.minute)
+        self._reset_daily_trackers_if_new_day(minute_key)
+        _reporting_helpers.sync_trade_blotter_broker_updates(self)
+        merged_queue = self._merge_position_queue()
+        unrealized_by_symbol, unrealized_total = self._compute_unrealized_pnl_from_local_signed_queue(merged_queue)
+        account_snapshot = {
+            "unrealized_pnl_by_symbol": dict(unrealized_by_symbol),
+            "unrealized_pnl_total": float(unrealized_total),
+            "realized_pnl_local": float(self._compute_realized_pnl_from_local_signed_queue()),
+        }
+        positions_snapshot = self._compute_positions_from_local_signed_queue(merged_queue, unrealized_by_symbol)
+        self._update_intraday_pnl_extremes(account_snapshot)
+        self._write_eod_report_if_needed(minute_key, account_snapshot, positions_snapshot)
+
+    async def _eod_report_loop(self) -> None:
+        while True:
+            try:
+                self._write_scheduled_eod_report_if_due(datetime.now(NY_TZ))
+            except Exception as exc:
+                print("⚠️ ", f"EOD report scheduling failed: {exc}; retrying in 5 seconds.")
+                await asyncio.sleep(5.0)
+                continue
+            await asyncio.sleep(1.0)
+
     def _reset_daily_trackers_if_new_day(self, minute_key: tuple[int, int, int, int, int]):
         y, m, d, _, _ = minute_key
         today_key = f"{y:04d}-{m:02d}-{d:02d}"
@@ -1580,6 +1618,7 @@ class MasterDriver(CommonDriver):
         strategy_name = str(self.trading_state.strategy_name or self.strategy_params.get("strategy_name", "") or "master_driver").strip()
         output_dir = str(
             self.strategy_params.get("log_dir_name")
+            or self.strategy_params.get("LOG_DIR")
             or self.strategy_params.get("LOG_DIR_NAME")
             or self.strategy_params.get("data_dir_name")
             or self.strategy_params.get("DATA_DIR_NAME")
@@ -2056,8 +2095,6 @@ class MasterDriver(CommonDriver):
             account_snapshot["realized_pnl_local"] = float(realized_local_num)
             positions_snapshot = self._compute_positions_from_local_signed_queue(merged_local_queue, unrealized_by_symbol)
             self._update_intraday_pnl_extremes(account_snapshot)
-            if session_status == "after_end":
-                self._write_eod_report_if_needed(minute_key, account_snapshot, positions_snapshot)
         except Exception as _broker_state_exc:
             print(
                 "⚠️ ",
@@ -2079,8 +2116,6 @@ class MasterDriver(CommonDriver):
             account_snapshot["realized_pnl_local"] = float(realized_local_num)
             positions_snapshot = self._compute_positions_from_local_signed_queue(merged_local_queue, unrealized_by_symbol)
             self._update_intraday_pnl_extremes(account_snapshot)
-            if session_status == "after_end":
-                self._write_eod_report_if_needed(minute_key, account_snapshot, positions_snapshot)
 
         if session_status == "after_end" and self._claim_eod_trigger(minute_key):
             await self._submit_eod_liquidation_before_strategy(
@@ -2351,6 +2386,14 @@ class MasterDriver(CommonDriver):
         self._load_or_create_position_queue_file()
         self._print_startup_configuration()
         self._print_heartbeat_csv_path()
+        report_task = asyncio.create_task(self._eod_report_loop())
+        try:
+            await self._run_live_stream()
+        finally:
+            report_task.cancel()
+            await asyncio.gather(report_task, return_exceptions=True)
+
+    async def _run_live_stream(self):
         confirm_stream_ok = await self.preflight_confirmation_fanout()
         if not confirm_stream_ok:
             print(
@@ -2447,7 +2490,7 @@ def _parse_args() -> argparse.Namespace:
         "--strategy",
         action="append",
         default=[],
-        help="Strategy function spec in module:function format, for example strat_bollinger_limit:call_back or strat_ratchet_single:call_back. Repeat flag for multiple strategies.",
+        help="Strategy function spec in module:function format, for example MachineTrader.strategies.strat_bollinger_limit:call_back or MachineTrader.strategies.strat_ratchet_single:call_back. Repeat flag for multiple strategies.",
     )
     parser.add_argument(
         "--strategy-bundle",
@@ -2456,7 +2499,7 @@ def _parse_args() -> argparse.Namespace:
         help="Named strategy bundle from strategy_registry.py (for example: core, bollinger, tanaka).",
     )
     parser.add_argument("--data-proxy-url", default=os.getenv("DATA_PROXY_URL", "ws://localhost:8765"))
-    parser.add_argument("--env-file", default=str(DEFAULT_ENV_FILE))
+    add_config_file_argument(parser, default=DEFAULT_ENV_FILE, include_symbol_file=False)
     parser.add_argument("--preflight-timeout", type=float, default=10.0)
     parser.add_argument("--preflight-bars-timeout", type=float, default=60.0)
     parser.add_argument(
@@ -2553,7 +2596,7 @@ async def _main_async():
     if not symbols:
         raise ValueError(
             "No symbols provided. Supply symbols as CLI arguments or set STRATEGY_SYMBOLS in the env file. "
-            "Example: python3 -m MachineTrader.master_driver SPY NVDA"
+            "Example: python3 -m MachineTrader.strategies.master_driver SPY NVDA"
         )
 
     strategy_params = {
@@ -2581,7 +2624,7 @@ async def _main_async():
     strategy_specs: list[str] = []
 
     if args.strategy_bundle:
-        registry = importlib.import_module("strategy_registry")
+        registry = importlib.import_module("MachineTrader.helpers.strategy_registry")
         bundle_specs = registry.get_bundle_specs(args.strategy_bundle)
         strategy_specs.extend(bundle_specs)
 

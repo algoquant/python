@@ -176,7 +176,7 @@ class GetArgs:
 
         return args
 
-    def parse_arguments(self):
+    def parse_arguments(self, *, symbol_file_option=False):
         """Parse command line arguments and populate the arguments dictionary."""
         parser = argparse.ArgumentParser(
             description="Trading strategy using Alpaca API",
@@ -258,11 +258,9 @@ Examples:
             default=None,
             help="Custom name for the trading strategy (default: auto-generated)",
         )
-        parser.add_argument(
-            "--env_file",
-            default=None,
-            help="Path to .env file for API keys (default: .env or system environment)",
-        )
+        from .parse_args import add_config_file_argument
+
+        add_config_file_argument(parser, default=None, include_symbol_file=symbol_file_option)
         parser.add_argument(
             "--interactive",
             action="store_true",

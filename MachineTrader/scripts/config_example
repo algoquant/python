@@ -1,0 +1,57 @@
+### Alpaca keys, strategy parameters, and other configuration settings
+
+# Address of the Alpaca WebSocket data proxy
+DATA_PROXY_URL=ws://localhost:8765
+TRADE_PROXY_URL=ws://127.0.0.1:8766
+
+# Data feed configuration
+DATA_FEED = IEX
+# Alpaca SIP data keys
+ALPACA_DATA_KEY=AWQCBXWEZ
+ALPACA_DATA_SECRET=ThpfxwoDj6T
+
+# Alpaca trading keys
+ALPACA_TRADE_KEY=L5BAV7J
+ALPACA_TRADE_SECRET=XAy1uhvU
+
+# The configuration file name
+CONFIG_FILE = "/Users/jerzy/Develop/Python/Trading/.env"
+# The source directory name
+SOURCE_DIR = "/Users/jerzy/Develop/trading/config/"
+# The file with the list of symbols
+SYMBOL_FILE_NAME = "/Users/jerzy/Develop/trading/config/stock_symbols.csv"
+# The trading logs directory name
+LOG_DIR = "/Users/jerzy/Develop/trading/logs/"
+
+# Trading account information
+ACCTNAME = "finance+pta13@aivelocityfund.com"
+ACCOUNT = "p2"
+
+# Strategy parameters
+STRATEGY_NAME = "Ladder_wider"
+STRATEGY_SYMBOLS = MU SPY META AMAT AMD MSFT AVGO GOOGL JPM PANW TSLA AAPL AMZN NVDA CRM XLK XOM QCOM COIN ORCL PLTR WMT INTC NFLX
+STRATEGY_QUANTITY = 2 2 3 3 3 4 4 5 5 5 5 5 6 8 9 9 10 11 11 13 13 15 18 23
+STRATEGY_ALPHA = 0.8
+STRATEGY_VOL_FLOOR = 0.5
+STRATEGY_HEARTBEAT_INTERVAL = 60
+STRATEGY_RISK_PREMIUM = 2.0
+STRATEGY_PRICE_PREMIUM = 0.0
+STRATEGY_VOL_PREMIUM = 0.0
+STRATEGY_USE_LIMIT = true
+STRATEGY_LIMIT_SPREAD = 0.15
+STRATEGY_TAKE_PROFIT_THRESHOLD = 150.0
+STRATEGY_TAKE_PROFIT_FACTOR = 400.0
+STRATEGY_POS_CAP = 0
+STRATEGY_START_TIME = 07:00:00
+STRATEGY_END_TIME = 16:59:00
+STRATEGY_REVERSE = true
+STRATEGY_EOD_FLATTEN = false
+
+# Logging configuration
+LOG_DIRECTORY = ./logs
+ENABLE_CSV_LOGGING = true
+
+# Supabase configuration
+SUPABASE_URL=https://uqdmplazvhdfehcqrhyb.supabase.co
+SUPABASE_KEY=sb_secret_-zRKEzuct7O8jil8ro0JkA_l0ufFMQw
+SUPABASE_USER_ID=0ac50e12-0a2c-47af-8343-eb29d3ae9317

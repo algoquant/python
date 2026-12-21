@@ -1413,6 +1413,8 @@ class AlpacAPI:
         self.canceled_file = None
         self.error_file = None
         self.proxy_connected = False
+        self._script_blotter_config_file = None
+        self._script_blotter_dir = None
         self.last_submit_rejection = None
         self.last_submit_attempt = None
         self.last_price = None
@@ -1440,6 +1442,34 @@ class AlpacAPI:
         self.canceled_file = FileMan.daily_path(self.canceled_file)
         self.submits_file = FileMan.daily_path(self.submits_file)
         self.error_file = FileMan.daily_path(self.error_file)
+
+    def configure_script_blotter(self, config_file, log_dir=None):
+        self._script_blotter_config_file = str(config_file or "")
+        self._script_blotter_dir = log_dir
+
+    def script_blotter_path(self):
+        from MachineTrader.helpers.file_handlers import refresh_order_daily_file_names
+
+        return refresh_order_daily_file_names(
+            self._script_blotter_dir,
+            config_file=self._script_blotter_config_file or None,
+        )["blotter_file"]
+
+    def record_script_trade_event(self, event_type, row):
+        from MachineTrader.helpers.file_handlers import append_script_trade_blotter_row
+
+        if self._script_blotter_config_file is None:
+            raise RuntimeError("Script trade blotter is not configured.")
+        return append_script_trade_blotter_row(self.script_blotter_path(), row, event_type=event_type)
+
+    def _persist_canceled_order(self, order_record, canceled_file):
+        if self._script_blotter_config_file is not None:
+            self.record_script_trade_event("cancellation", order_record)
+        else:
+            FileMan.append_row_to_csv(self.state_file, order_record)
+            if self.persist_submits_log and self.submits_file:
+                FileMan.append_row_to_csv(self.submits_file, order_record)
+            FileMan.append_row_to_csv(canceled_file, order_record)
 
 
     def convert_bar(self, proxy_bar):
@@ -1655,7 +1685,7 @@ class AlpacAPI:
     # end create_trade_clients
 
 
-    def create_data_client(self, env_file=None, DATA_KEY="DATA_KEY", DATA_SECRET="DATA_SECRET"):
+    def create_data_client(self, env_file=None, DATA_KEY="DATA_KEY", DATA_SECRET="DATA_SECRET", *, credentials: tuple[str, str] | None = None):
         """
         Create and configure SDK data client for historical data access.
         
@@ -1663,6 +1693,7 @@ class AlpacAPI:
             env_file (str): Path to environment file. Defaults to '.env'.
             DATA_KEY (str): API key for data access. If None, reads from environment.
             DATA_SECRET (str): API secret for data access. If None, reads from environment.
+            credentials: Optional explicit key/secret pair, used instead of environment variables.
         
         Returns:
             StockHistoricalDataClient: Configured data client instance.
@@ -1692,8 +1723,11 @@ class AlpacAPI:
 
         try:
             # Load environment variables if credentials not provided
-            DATA_KEY = os.getenv(DATA_KEY)
-            DATA_SECRET = os.getenv(DATA_SECRET)
+            if credentials is None:
+                DATA_KEY = os.getenv(DATA_KEY)
+                DATA_SECRET = os.getenv(DATA_SECRET)
+            else:
+                DATA_KEY, DATA_SECRET = credentials
             # Validate credentials
             if not DATA_KEY or not DATA_SECRET:
                 raise ValueError(f"API credentials not found. Check {env_file} or provide DATA_KEY and DATA_SECRET parameters.")
@@ -1709,7 +1743,7 @@ class AlpacAPI:
     # end create_data_client
 
 
-    def create_data_stream_client(self, env_file=None, DATA_KEY="DATA_KEY", DATA_SECRET="DATA_SECRET", feed=None):
+    def create_data_stream_client(self, env_file=None, DATA_KEY="DATA_KEY", DATA_SECRET="DATA_SECRET", feed=None, *, credentials: tuple[str, str] | None = None, stop_on_error: bool = False):
         """
         Create and configure SDK live data stream client for real-time bar access.
 
@@ -1718,6 +1752,8 @@ class AlpacAPI:
             DATA_KEY (str): API key name for data access. If None, reads from environment.
             DATA_SECRET (str): API secret name for data access. If None, reads from environment.
             feed: Optional Alpaca data feed passed to StockDataStream.
+            credentials: Optional explicit key/secret pair, used instead of environment variables.
+            stop_on_error: Stop on stream errors instead of retrying.
 
         Returns:
             StockDataStream: Configured live data stream client instance.
@@ -1730,17 +1766,25 @@ class AlpacAPI:
             print("📄 Loading environment variables from default .env file or system environment")
 
         try:
-            DATA_KEY = os.getenv(DATA_KEY)
-            DATA_SECRET = os.getenv(DATA_SECRET)
+            if credentials is None:
+                DATA_KEY = os.getenv(DATA_KEY)
+                DATA_SECRET = os.getenv(DATA_SECRET)
+            else:
+                DATA_KEY, DATA_SECRET = credentials
             if not DATA_KEY or not DATA_SECRET:
                 raise ValueError(
                     f"API credentials not found. Check {env_file} or provide DATA_KEY and DATA_SECRET parameters."
                 )
 
-            if feed is None:
-                self.data_stream_client = StockDataStream(DATA_KEY, DATA_SECRET)
+            if stop_on_error:
+                from MachineTrader.helpers.market_data import FailFastStockDataStream
+                stream_class = FailFastStockDataStream
             else:
-                self.data_stream_client = StockDataStream(DATA_KEY, DATA_SECRET, feed=feed)
+                stream_class = StockDataStream
+            if feed is None:
+                self.data_stream_client = stream_class(DATA_KEY, DATA_SECRET)
+            else:
+                self.data_stream_client = stream_class(DATA_KEY, DATA_SECRET, feed=feed)
 
             logging.info("Data stream client created successfully")
             return self.data_stream_client
@@ -2156,7 +2200,9 @@ class AlpacAPI:
             raise ValueError("Trading client not initialized. Call create_trade_clients() first.")
 
         self._refresh_daily_files()
-        if canceled_file is None:
+        if self._script_blotter_config_file is not None:
+            canceled_file = self.script_blotter_path()
+        elif canceled_file is None:
             canceled_file = self.canceled_file
 
         if orders_list is None:
@@ -2171,16 +2217,15 @@ class AlpacAPI:
                 try:
                     self.trading_client.cancel_order_by_id(order_id=order_id)
                     order_status = self.trading_client.get_order_by_id(order_id=order_id)
-                    order_record = order_status.model_dump()
-                    FileMan.append_row_to_csv(self.state_file, order_record)
-                    if self.persist_submits_log and self.submits_file:
-                        FileMan.append_row_to_csv(self.submits_file, order_record)
-                    FileMan.append_row_to_csv(canceled_file, order_record)
-                    print(f"Cancelled order: {order_id} for {symbol}")
-                    orders_list.remove(open_order)
-                    print(f"Removed order ID {order_id} from open orders list. Remaining number of open orders: {len(orders_list)}")
                 except Exception as e:
                     print(f"Error canceling order {order_id} for {symbol}: {e}")
+                    if self._script_blotter_config_file is not None:
+                        self.record_script_trade_event("error", {"order_id": order_id, "symbol": symbol, "error": str(e)})
+                    continue
+                self._persist_canceled_order(order_status.model_dump(), canceled_file)
+                print(f"Cancelled order: {order_id} for {symbol}")
+                orders_list.remove(open_order)
+                print(f"Removed order ID {order_id} from open orders list. Remaining number of open orders: {len(orders_list)}")
             if canceled_file is not None:
                 print(f"Canceled orders saved to {canceled_file}")
             else:
@@ -2198,18 +2243,17 @@ class AlpacAPI:
             try:
                 self.trading_client.cancel_order_by_id(order_id=order_id)
                 order_status = self.trading_client.get_order_by_id(order_id=order_id)
-                order_record = order_status.model_dump()
-                FileMan.append_row_to_csv(self.state_file, order_record)
-                if self.persist_submits_log and self.submits_file:
-                    FileMan.append_row_to_csv(self.submits_file, order_record)
-                FileMan.append_row_to_csv(canceled_file, order_record)
-                orders_list.remove(order_id)
-                print(f"Cancelled order: {order_id} for {symbol}")
-                print(f"Removed order ID {order_id} from open orders list. Remaining number of open orders: {len(orders_list)}")
             except Exception as e:
                 print(f"Error canceling order {order_id} for {symbol}: {e}")
+                if self._script_blotter_config_file is not None:
+                    self.record_script_trade_event("error", {"order_id": order_id, "symbol": symbol, "error": str(e)})
                 orders_list.remove(order_id)
                 print(f"Removed order ID {order_id} from the open orders list after the error. Remaining number of open orders: {len(orders_list)}")
+                continue
+            self._persist_canceled_order(order_status.model_dump(), canceled_file)
+            orders_list.remove(order_id)
+            print(f"Cancelled order: {order_id} for {symbol}")
+            print(f"Removed order ID {order_id} from open orders list. Remaining number of open orders: {len(orders_list)}")
 
         if canceled_file is not None:
             print(f"Canceled orders saved to {canceled_file}")
@@ -2236,7 +2280,9 @@ class AlpacAPI:
             raise ValueError("Trading client not initialized. Call create_trade_clients() first.")
 
         self._refresh_daily_files()
-        if canceled_file is None:
+        if self._script_blotter_config_file is not None:
+            canceled_file = self.script_blotter_path()
+        elif canceled_file is None:
             canceled_file = self.canceled_file
 
         open_orders = self.get_open_orders()
@@ -2251,15 +2297,14 @@ class AlpacAPI:
             try:
                 self.trading_client.cancel_order_by_id(order_id=order_id)
                 order_status = self.trading_client.get_order_by_id(order_id=order_id)
-                order_record = order_status.model_dump()
-                canceled_orders.append(order_status)
-                FileMan.append_row_to_csv(self.state_file, order_record)
-                if self.persist_submits_log and self.submits_file:
-                    FileMan.append_row_to_csv(self.submits_file, order_record)
-                FileMan.append_row_to_csv(canceled_file, order_record)
-                print(f"Cancelled order: {order_id}")
             except Exception as e:
                 print(f"Error canceling order {order_id}: {e}")
+                if self._script_blotter_config_file is not None:
+                    self.record_script_trade_event("error", {"order_id": order_id, "error": str(e)})
+                continue
+            self._persist_canceled_order(order_status.model_dump(), canceled_file)
+            canceled_orders.append(order_status)
+            print(f"Cancelled order: {order_id}")
 
         if canceled_file is not None:
             print(f"Canceled orders saved to {canceled_file}")
@@ -2335,6 +2380,8 @@ class AlpacAPI:
         if shares_to_trade <= 0:
             self.last_submit_attempt["reason"] = "no shares available"
             print(f"No shares can be submitted for {symbol} with side={side}. Exiting.")
+            if self._script_blotter_config_file is not None:
+                self.record_script_trade_event("error", self.last_submit_attempt)
             return None
         
         time_now = format_timestamp_ny(None)
@@ -2381,24 +2428,12 @@ class AlpacAPI:
             if order_response is None:
                 self.last_submit_attempt["reason"] = "broker returned no order response"
                 print(f"❌ Order submission failed: order_response is None")
-                return None
-            
-            print(f"✅ Order submitted: Symbol={order_response.symbol}, Type={order_response.type}, Side={order_response.side}, Qty={order_response.qty}")
-            self.last_submit_rejection = None
-            
-            # Add order to tracking list with limit price
-            order_id = str(order_response.id)
-            self.orders_list[order_id] = limit_price
-            print(f"📝 Added order {order_id} to tracking list with price {limit_price}")
-            
-            # Save the submit information to a CSV file
-            order_frame = order_response.model_dump()  # or order_response._raw for some SDKs
-            order_frame = pd.DataFrame([order_frame])
-            # Append to CSV only when a submit log path is configured.
-            if self.persist_submits_log and self.submits_file:
-                order_frame.to_csv(self.submits_file, mode="a", header=not os.path.exists(self.submits_file), index=False)
-                print(f"📁 Order appended to {self.submits_file}")
-            return order_response
+            else:
+                print(f"✅ Order submitted: Symbol={order_response.symbol}, Type={order_response.type}, Side={order_response.side}, Qty={order_response.qty}")
+                self.last_submit_rejection = None
+                order_id = str(order_response.id)
+                self.orders_list[order_id] = limit_price
+                print(f"📝 Added order {order_id} to tracking list with price {limit_price}")
             
         except self.RateLimitExceededError as e:
             self.last_submit_rejection = self._parse_submit_rejection(symbol, side, e)
@@ -2412,7 +2447,13 @@ class AlpacAPI:
                 "side": side, 
                 "message": str(e)
             }])
-            if self.error_file:
+            if order_response is None:
+                if self._script_blotter_config_file is not None:
+                    self.record_script_trade_event("error", self.last_submit_attempt)
+                return None
+            if self._script_blotter_config_file is not None:
+                self.record_script_trade_event("error", error_msg.to_dict("records")[0])
+            elif self.error_file:
                 error_msg.to_csv(self.error_file, mode="a", header=not os.path.exists(self.error_file), index=False)
             return None
             
@@ -2427,16 +2468,27 @@ class AlpacAPI:
                 "side": side, 
                 "message": str(e)
             }])
-            if self.error_file:
+            if self._script_blotter_config_file is not None:
+                self.record_script_trade_event("error", error_msg.to_dict("records")[0])
+            elif self.error_file:
                 error_msg.to_csv(self.error_file, mode="a", header=not os.path.exists(self.error_file), index=False)
             print(f"❌ Trade order rejected: {e}")
             return None
+
+        if self._script_blotter_config_file is not None:
+            path = self.record_script_trade_event("submission", order_response.model_dump())
+            print(f"📁 Order appended to {path}")
+        elif self.persist_submits_log and self.submits_file:
+            order_frame = pd.DataFrame([order_response.model_dump()])
+            order_frame.to_csv(self.submits_file, mode="a", header=not os.path.exists(self.submits_file), index=False)
+            print(f"📁 Order appended to {self.submits_file}")
+        return order_response
 
     # end submit_order
 
 
     @staticmethod
-    async def stream_bars(symbol, strategy):
+    async def stream_bars(symbol, strategy, *, stop_on_error=False):
         """
         Stream the price bars from the WebSocket proxy and pass them on to a trading strategy.
 
@@ -2451,9 +2503,10 @@ class AlpacAPI:
         import json
         from TechIndic import Bar
         import websockets
+        from MachineTrader.helpers.market_data import MarketDataError, market_data_error, validate_bar_event
 
         # Connect to the WebSocket proxy URL
-        data_proxy_url = getattr(self, "data_proxy_url", None) or os.getenv("DATA_PROXY_URL", "ws://localhost:8765")
+        data_proxy_url = getattr(strategy.alpaca_sdk, "data_proxy_url", None) or os.getenv("DATA_PROXY_URL", "ws://localhost:8765")
         reconnect_delay = 5
         while True:
             try:
@@ -2465,21 +2518,39 @@ class AlpacAPI:
                             # Alpaca sends a list of events, each is a dict
                             if isinstance(data, list):
                                 for event in data:
+                                    if stop_on_error and event.get("T") == "error":
+                                        raise ValueError(event.get("msg", "Proxy reported a data error"))
                                     # Only handle bar events for our symbol
                                     if event.get("T") == "b" and event.get("S") == symbol:
+                                        if stop_on_error:
+                                            validate_bar_event(event)
                                         # Create a Bar object directly from the event data
                                         bar_object = Bar(event)
                                         # Call the trading strategy function through execute_strategy
                                         await strategy.execute_strategy(bar_object)
                             elif isinstance(data, dict):
+                                if stop_on_error and data.get("T") == "error":
+                                    raise ValueError(data.get("msg", "Proxy reported a data error"))
                                 if data.get("T") == "b" and data.get("S") == symbol:
+                                    if stop_on_error:
+                                        validate_bar_event(data)
                                     # Create a Bar object directly from the data
                                     bar_object = Bar(data)
                                     # Call the trading strategy function through execute_strategy
                                     await strategy.execute_strategy(bar_object)
-                        except Exception as e:
+                            elif stop_on_error:
+                                raise ValueError("Invalid proxy event")
+                        except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError, websockets.WebSocketException) as e:
+                            if stop_on_error:
+                                raise market_data_error("proxy bar stream", e) from e
                             print(f"Error processing message: {e}")
-            except Exception as e:
+                    if stop_on_error:
+                        raise market_data_error("proxy bar stream", "Connection closed")
+            except MarketDataError:
+                raise
+            except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError, websockets.WebSocketException) as e:
+                if stop_on_error:
+                    raise market_data_error("proxy bar stream", e) from e
                 print(f"WebSocket error: {e}. Reconnecting in {reconnect_delay} seconds...")
                 time.sleep(reconnect_delay)
 

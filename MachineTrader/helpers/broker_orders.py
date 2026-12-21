@@ -9,6 +9,7 @@ order-management utilities used by master drivers.
 import re
 from pathlib import Path
 
+from alpaca.common.enums import Sort
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import QueryOrderStatus
 from alpaca.trading.enums import OrderSide, TimeInForce
@@ -24,6 +25,10 @@ from MachineTrader.helpers.api_responses import (
 TERMINAL_ORDER_STATUSES = set(ORDER_STATUS_GROUPS["terminal"])
 
 
+class _PagedOrdersRequest(GetOrdersRequest):
+    before_order_id: str | None = None
+
+
 def create_trading_client_from_env(env_file: str) -> TradingClient:
     env_path = Path(str(env_file or "").strip()).expanduser()
     if not env_path.is_file():
@@ -37,6 +42,29 @@ def create_trading_client_from_env(env_file: str) -> TradingClient:
             f"Trading environment file must define ALPACA_TRADE_KEY and ALPACA_TRADE_SECRET: {env_path}"
         )
     return TradingClient(trade_key, trade_secret)
+
+
+def get_all_open_orders(trading_client: TradingClient, symbols: list[str] | None = None):
+    """Fetch open orders, including pages beyond Alpaca's response limit."""
+    orders = []
+    seen_ids = set()
+    before_order_id = None
+    while True:
+        page = trading_client.get_orders(filter=_PagedOrdersRequest(
+            status=QueryOrderStatus.OPEN,
+            symbols=symbols,
+            limit=500,
+            direction=Sort.DESC,
+            before_order_id=before_order_id,
+        ))
+        for order in page:
+            if order.id in seen_ids:
+                raise RuntimeError("Unable to paginate open orders: Alpaca returned a duplicate order.")
+            orders.append(order)
+            seen_ids.add(order.id)
+        if len(page) < 500:
+            return orders
+        before_order_id = str(page[-1].id)
 
 
 def submit_reverse_copy_order(
@@ -212,7 +240,9 @@ except ImportError:
         wait_for_market_order_resolution,
     )
 
-def cancel_conflicting_opposite_orders(trading_client, symbol: str, liquidation_side, *, print_fn=print) -> int:
+def cancel_conflicting_opposite_orders(
+    trading_client, symbol: str, liquidation_side, *, print_fn=print, on_cancel=None, on_error=None,
+) -> int:
     """Cancel opposite-side market/stop-family open orders for one symbol."""
     symbol_key = str(symbol or "").strip().upper()
     side_text = enum_text(liquidation_side)
@@ -249,18 +279,23 @@ def cancel_conflicting_opposite_orders(trading_client, symbol: str, liquidation_
 
         try:
             trading_client.cancel_order_by_id(order_id)
-            canceled_count += 1
-            if callable(print_fn):
-                print_fn(
-                    "🧹 ",
-                    f"Canceled conflicting order id={order_id} symbol={symbol_key} type={order_type} side={order_side_text}",
-                )
         except Exception as exc:
             if callable(print_fn):
                 print_fn(
                     "⚠️ ",
                     f"Failed to cancel conflicting order id={order_id} symbol={symbol_key} type={order_type}: {exc}",
                 )
+            if on_error is not None:
+                on_error(order, exc)
+            continue
+        canceled_count += 1
+        if on_cancel is not None:
+            on_cancel(order)
+        if callable(print_fn):
+            print_fn(
+                "🧹 ",
+                f"Canceled conflicting order id={order_id} symbol={symbol_key} type={order_type} side={order_side_text}",
+            )
 
     return canceled_count
 

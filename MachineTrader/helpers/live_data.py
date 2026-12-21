@@ -4,8 +4,10 @@ import asyncio
 import json
 import os
 import threading
+from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone as dt_timezone
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import websockets
@@ -13,8 +15,8 @@ from alpaca.data.enums import DataFeed
 from alpaca.data.requests import StockLatestBarRequest, StockLatestQuoteRequest
 
 from .markets import Markets
-from .parse_args import parse_hhmm_or_default
-from .setup_strat import get_env_text
+from .parse_args import parse_hhmm_or_default, resolve_script_symbols_from_values
+from .setup_strat import get_env_text, read_env_file_if_changed
 from .timestamp_utils import coerce_market_datetime_ny
 
 NY_TZ = ZoneInfo("America/New_York")
@@ -36,6 +38,88 @@ def resolve_proxy_schedule_from_env(env_values: dict[str, Any]) -> tuple[dtime, 
         parse_hhmm_or_default(start_text, "00:00"),
         parse_hhmm_or_default(end_text, "23:59"),
     )
+
+
+def resolve_data_proxy_port(proxy_url: str | None, default_port: int = 8765) -> int:
+    """Return the listener port from a WebSocket proxy URL, or its default."""
+    raw_url = str(proxy_url or "").strip()
+    if not raw_url:
+        return int(default_port)
+
+    parsed = urlsplit(raw_url)
+    if parsed.scheme not in {"ws", "wss"} or not parsed.hostname:
+        raise ValueError("DATA_PROXY_URL must be a ws:// or wss:// URL with a hostname.")
+
+    port = parsed.port
+    resolved_port = int(default_port) if port is None else port
+    if not 1 <= resolved_port <= 65535:
+        raise ValueError(f"DATA_PROXY_URL port must be between 1 and 65535; got {resolved_port}.")
+    return resolved_port
+
+
+@dataclass
+class ProxyReloadResult:
+    env_values: dict[str, Any]
+    env_file_signature: tuple[int, int] | None
+    symbols: list[str]
+    schedule: tuple[dtime, dtime]
+    symbols_changed: bool = False
+
+
+def reload_proxy_configuration(
+    *,
+    env_file_path: str,
+    env_values: dict[str, Any],
+    env_file_signature: tuple[int, int] | None,
+    cli_symbols: list[str],
+    symbols: list[str],
+    schedule: tuple[dtime, dtime],
+    flush_pending: Callable[[], None],
+    clear_idle: Callable[[], None],
+    market_data: tuple[dict, ...],
+    print_fn: Callable[..., None] = print,
+    cli_symbol_file: str | None = None,
+) -> ProxyReloadResult:
+    """Reload proxy schedule and symbol subscription from their configured files."""
+    if env_file_path:
+        try:
+            updated_values, signature = read_env_file_if_changed(
+                env_file_path, env_file_signature
+            )
+        except (OSError, ValueError) as exc:
+            print_fn(f"[Alpaca Proxy] Unable to reload environment file: {exc}")
+            return ProxyReloadResult(env_values, env_file_signature, symbols, schedule)
+        if signature == (-1, -1):
+            if env_file_signature != signature:
+                print_fn(f"[Alpaca Proxy] Environment file unavailable: {env_file_path}; retaining current settings.")
+            env_file_signature = signature
+        elif updated_values is not None:
+            env_values = updated_values
+            env_file_signature = signature
+            new_schedule = resolve_proxy_schedule_from_env(env_values)
+            if new_schedule != schedule:
+                schedule = new_schedule
+                clear_idle()
+                print_fn(f"[Alpaca Proxy] Updated schedule: {schedule[0]} to {schedule[1]}.")
+
+    if cli_symbols:
+        return ProxyReloadResult(env_values, env_file_signature, symbols, schedule)
+
+    new_symbols = resolve_script_symbols_from_values(
+        [], env_values, env_file_path, cli_symbol_file=cli_symbol_file,
+    )
+    if not new_symbols:
+        print_fn("[Alpaca Proxy] No symbols available after reload; retaining current subscription.")
+        return ProxyReloadResult(env_values, env_file_signature, symbols, schedule)
+    if new_symbols == symbols:
+        return ProxyReloadResult(env_values, env_file_signature, symbols, schedule)
+
+    flush_pending()
+    for data in market_data:
+        for symbol in set(data) - set(new_symbols):
+            del data[symbol]
+    print_fn(f"[Alpaca Proxy] Updated symbols: {new_symbols}")
+    return ProxyReloadResult(env_values, env_file_signature, new_symbols, schedule, True)
 
 
 def minutes_since_midnight(value: dtime) -> int:
@@ -517,11 +601,13 @@ def latest_alpaca_market_data_with_feed_fallback(
     *,
     data_client,
     symbols: list[str],
+    selected_feed: DataFeed | None = None,
     print_fn=print,
 ):
-    """Fetch complete latest bars and quotes from SIP, then IEX."""
+    """Fetch complete latest bars and quotes, optionally restricting the feed."""
     errors: list[str] = []
-    for feed in (DataFeed.SIP, DataFeed.IEX):
+    feeds = (selected_feed,) if selected_feed is not None else (DataFeed.SIP, DataFeed.IEX)
+    for feed in feeds:
         bar_request = StockLatestBarRequest(symbol_or_symbols=symbols, feed=feed)
         quote_request = StockLatestQuoteRequest(symbol_or_symbols=symbols, feed=feed)
         try:
@@ -531,18 +617,23 @@ def latest_alpaca_market_data_with_feed_fallback(
             missing_quotes = [symbol for symbol in symbols if latest_quotes.get(symbol) is None]
             if missing_bars or missing_quotes:
                 raise RuntimeError(f"missing bars={missing_bars} missing quotes={missing_quotes}")
-            if feed == DataFeed.IEX:
+            if selected_feed is None and feed == DataFeed.IEX:
                 print_fn("⚠️ ", f"SIP market data failed; using IEX. SIP error: {errors[0]}")
             return feed, bar_request, latest_bars, latest_quotes
         except Exception as exc:
             errors.append(str(exc))
 
+    if selected_feed is not None:
+        raise RuntimeError(f"{selected_feed.value.upper()} market data request failed: {errors[0]}")
     raise RuntimeError(f"SIP and IEX market data requests failed. SIP error: {errors[0]}; IEX error: {errors[1]}")
 
 
 __all__ = [
     "NY_TZ",
     "resolve_proxy_schedule_from_env",
+    "resolve_data_proxy_port",
+    "ProxyReloadResult",
+    "reload_proxy_configuration",
     "minutes_since_midnight",
     "is_within_time_window",
     "is_market_open_day",

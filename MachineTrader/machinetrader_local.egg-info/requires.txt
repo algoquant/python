@@ -1,0 +1,5 @@
+alpaca-py>=0.45.0
+numpy
+pandas
+python-dotenv
+websockets

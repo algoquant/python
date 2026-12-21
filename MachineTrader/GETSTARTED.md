@@ -1,0 +1,49 @@
+### Run these scripts (change the directories):
+
+Install MachineTrader\
+  python3 -m pip install -e /Users/jerzy/Develop/Python/MachineTrader
+
+Get live stock prices\
+  python3 get_live_prices.py SPY --config_file /Users/jerzy/Develop/Python/MachineTrader/scripts/config_example
+
+Get live bar prices\
+  python3 get_live_bars.py SPY --config_file /Users/jerzy/Develop/Python/MachineTrader/scripts/config_example
+
+Download historical stock prices\
+
+Get account info\
+  python3 get_account_info.py --config_file /Users/jerzy/Develop/Python/MachineTrader/scripts/config_example
+
+Submit a market buy order\
+  python3 submit_order.py SPY market buy 1 0.5 --config_file /Users/jerzy/Develop/Python/MachineTrader/scripts/config_example
+
+Submit a limit buy order\
+  python3 submit_order.py SPY limit buy 1 0.5 --config_file /Users/jerzy/Develop/Python/MachineTrader/scripts/config_example
+
+Start the trade confirm stream:\
+  python3 -m MachineTrader.confirm_stream_owner --config_file /Users/jerzy/Develop/Python/MachineTrader/scripts/config_example
+
+Subscribe to trade confirm stream\
+  python3 stream_confirmations.py --config_file /Users/jerzy/Develop/Python/MachineTrader/scripts/config_example
+
+
+
+Read blotter\
+
+Get open orders\
+  python3 get_orders.py --config_file /Users/jerzy/Develop/Python/MachineTrader/scripts/config_example
+
+Cancel some open orders\
+  python3 cancel_orders.py XLK --config_file /Users/jerzy/Develop/Python/MachineTrader/scripts/config_example
+
+Cancel all open orders\
+  python3 cancel_orders_all.py --config_file /Users/jerzy/Develop/Python/MachineTrader/scripts/config_example
+
+Save to blotter\
+
+Liquidate positions using market orders\
+  python3 liquidate_positions_market.py --config_file /Users/jerzy/Develop/Python/MachineTrader/scripts/config_example
+
+
+Launch a strategy\
+

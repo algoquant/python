@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import csv
+import fcntl
 import json
 import math
 import os
 import re
+import tempfile
 import builtins as _builtins
 import pandas as pd
+from dotenv import dotenv_values
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +27,7 @@ from MachineTrader.helpers.api_responses import (
     event_in_group,
     status_in_group,
 )
+from MachineTrader.helpers.parse_args import resolve_log_dir, resolve_output_path
 
 NY_TZ = ZoneInfo("America/New_York")
 FILL_MERGE_WINDOW = timedelta(minutes=1)
@@ -474,11 +478,7 @@ def resolve_csv_path(raw_path: str, default_name: str) -> Path:
 def resolve_csv_path_with_strategy_params(raw_path: str, default_name: str, strategy_params: dict[str, Any] | None) -> Path:
     candidate = str(raw_path or "").strip()
     params = strategy_params or {}
-    log_dir_name = str(
-        params.get("log_dir_name")
-        or params.get("LOG_DIR_NAME")
-        or ""
-    ).strip()
+    log_dir_name = resolve_log_dir(params)
     if not log_dir_name:
         log_dir_name = str(
             params.get("data_dir_name")
@@ -505,7 +505,7 @@ def _resolve_log_csv_path(default_name: str, owner: Any | None = None) -> Path:
         if isinstance(strategy_params, dict):
             log_dir_name = str(
                 strategy_params.get("log_dir_name", "")
-                or strategy_params.get("LOG_DIR_NAME", "")
+                or strategy_params.get("LOG_DIR", "")
                 or ""
             ).strip()
         if not log_dir_name:
@@ -513,7 +513,7 @@ def _resolve_log_csv_path(default_name: str, owner: Any | None = None) -> Path:
             log_dir_name = str(getattr(trading_state, "log_dir_name", "") or "").strip()
 
     if not log_dir_name:
-        log_dir_name = str(os.getenv("LOG_DIR_NAME", "") or "").strip()
+        log_dir_name = resolve_log_dir(default="logs")
     if not log_dir_name:
         log_dir_name = "logs"
     return _resolve_data_dir(log_dir_name) / str(default_name or "output.csv").strip()
@@ -637,12 +637,14 @@ def create_daily_file_names(strategy_name: str, dir_name: str | None, timezone: 
     date_short = datetime.now(timezone).strftime("%Y%m%d")
     data_dir = _resolve_data_dir(dir_name)
     strategy_component = _sanitize_path_component(strategy_name)
+    blotter_path = data_dir / f"{strategy_component}_blotter_{date_short}.csv"
     return {
         "state_file": str(data_dir / f"{strategy_component}_state_{date_short}.csv"),
-        "submits_file": str(data_dir / f"{strategy_component}_submits_{date_short}.csv"),
-        "fills_file": str(data_dir / f"{strategy_component}_fills_{date_short}.csv"),
-        "canceled_file": str(data_dir / f"{strategy_component}_canceled_{date_short}.csv"),
+        "submits_file": str(blotter_path),
+        "fills_file": str(blotter_path),
+        "canceled_file": str(blotter_path),
         "error_file": str(data_dir / f"{strategy_component}_error_{date_short}.csv"),
+        "blotter_file": str(blotter_path),
     }
 
 
@@ -652,14 +654,68 @@ def current_price_bars_file_name(symbol: str, dir_name: str | None, timezone: Zo
     return str(data_dir / f"price_bars_{str(symbol).strip().upper()}_{date_short}.csv")
 
 
-def refresh_order_daily_file_names(dir_name: str | None, timezone: ZoneInfo = NY_TZ) -> dict[str, str]:
+def refresh_order_daily_file_names(
+    dir_name: str | None,
+    timezone: ZoneInfo = NY_TZ,
+    *,
+    config_file: str | Path | None = None,
+) -> dict[str, str]:
     date_short = datetime.now(timezone).strftime("%Y%m%d")
-    data_dir = _resolve_data_dir(dir_name)
+    if config_file:
+        config_path = Path(config_file).expanduser()
+        values = dotenv_values(config_path) if config_path.is_file() else {}
+        resolved_dir = resolve_log_dir(values, config_file=config_path, default=str(dir_name or "").strip())
+    else:
+        resolved_dir = resolve_log_dir(default=str(dir_name or "").strip())
+    data_dir = _resolve_data_dir(resolved_dir or dir_name)
+    blotter_path = data_dir / f"blotter_{date_short}.csv"
     return {
-        "submits_file": str(data_dir / f"submits_{date_short}.csv"),
-        "fills_file": str(data_dir / f"fills_{date_short}.csv"),
-        "error_file": str(data_dir / f"error_{date_short}.csv"),
+        "submits_file": str(blotter_path),
+        "fills_file": str(blotter_path),
+        "state_file": str(blotter_path),
+        "error_file": str(blotter_path),
+        "blotter_file": str(blotter_path),
+        "canceled_file": str(blotter_path),
     }
+
+
+def append_script_trade_blotter_row(
+    blotter_path: str | Path,
+    row: dict[str, Any],
+    *,
+    event_type: str,
+) -> str:
+    """Append a trade event while preserving existing rows and columns."""
+    path = Path(blotter_path).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(row or {})
+    original_event = payload.pop("event", None)
+    if original_event is not None and str(original_event) != str(event_type):
+        payload.setdefault("broker_event", original_event)
+    if "timestamp" not in payload and "timestamp_ny" not in payload:
+        payload["timestamp"] = datetime.now(NY_TZ).isoformat()
+    payload = {"event": str(event_type).strip(), **payload}
+
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o666)
+    with os.fdopen(fd, "r+", newline="", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        reader = csv.DictReader(handle)
+        existing_fields = list(reader.fieldnames or [])
+        fields = list(dict.fromkeys(["event", *existing_fields, *payload.keys()]))
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        if fields != existing_fields:
+            existing_rows = list(reader)
+            if any(None in existing for existing in existing_rows):
+                raise ValueError(f"Malformed trade blotter CSV: {path}")
+            handle.seek(0)
+            handle.truncate()
+            writer.writeheader()
+            for existing in existing_rows:
+                writer.writerow({field: existing.get(field, "") for field in fields})
+        else:
+            handle.seek(0, os.SEEK_END)
+        writer.writerow({field: payload.get(field, "") for field in fields})
+    return str(path)
 
 
 def build_proxy_error_csv_path(dir_name: str | None, timezone: ZoneInfo = NY_TZ) -> Path:
@@ -771,12 +827,37 @@ def _latest_bar_timestamp_text(
     return ""
 
 
+def _remove_leading_symbol_column(file_path: Path) -> None:
+    with file_path.open("r", newline="", encoding="utf-8") as source:
+        rows = list(csv.reader(source))
+    if not rows or not rows[0] or rows[0][0].strip().lower() != "symbol":
+        return
+
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            newline="",
+            encoding="utf-8",
+            dir=file_path.parent,
+            delete=False,
+        ) as temp_file:
+            temp_path = Path(temp_file.name)
+            writer = csv.writer(temp_file)
+            writer.writerows(row[1:] for row in rows)
+        os.replace(temp_path, file_path)
+    finally:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink()
+
+
 def append_bar_to_symbol_date_csv(
     event: dict,
     data_dir_name: str | Path,
     fallback_tz: ZoneInfo = NY_TZ,
     date_format: str = "%Y-%m-%d",
     timestamp_format: str = "%Y-%m-%d %H:%M:%S",
+    include_symbol: bool = True,
 ) -> str | None:
     symbol = str(event.get("S", "") or "").strip().upper()
     if not symbol:
@@ -789,8 +870,10 @@ def append_bar_to_symbol_date_csv(
         date_format=date_format,
     )
     file_path = data_dir_path / f"{symbol}_{target_date}.csv"
+    if not include_symbol and file_path.is_file():
+        _remove_leading_symbol_column(file_path)
+
     row = {
-        "symbol": symbol,
         "timestamp": bar_timestamp_from_event(
             event,
             fallback_tz=fallback_tz,
@@ -804,10 +887,87 @@ def append_bar_to_symbol_date_csv(
         "trade_count": event.get("n"),
         "vwap": event.get("vw"),
     }
+    if include_symbol:
+        row = {"symbol": symbol, **row}
 
     _append_dict_row(file_path, list(row.keys()), row, encoding="utf-8")
 
     return str(file_path)
+
+
+def append_live_price_bars(
+    config_file: str | Path,
+    bars: dict[str, dict[str, Any]],
+    *,
+    price_type: str,
+    timezone: ZoneInfo = NY_TZ,
+) -> Path:
+    """Append latest bars to the current day's shared live-prices CSV."""
+    if price_type not in {"trade", "quote"}:
+        raise ValueError(f"Invalid live price type: {price_type!r}")
+    date_text = datetime.now(timezone).strftime("%Y%m%d")
+    path = resolve_output_path(config_file, f"prices_live__{date_text}.csv")
+    old_fields = ["Symbol", "Timestamp", "Open", "High", "Low", "Close", "Volume", "VWAP"]
+    fields = ["Symbol", "Timestamp", "Type", "Open", "High", "Low", "Close", "Volume", "VWAP"]
+    rows = []
+    for symbol, bar in bars.items():
+        timestamp = bar.get("timestamp")
+        rows.append({
+            "Symbol": symbol,
+            "Timestamp": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp,
+            "Type": price_type,
+            "Open": bar.get("open"),
+            "High": bar.get("high"),
+            "Low": bar.get("low"),
+            "Close": bar.get("close"),
+            "Volume": bar.get("volume"),
+            "VWAP": bar.get("vwap"),
+        })
+
+    lock_path = path.with_name(f".{path.name}.lock")
+    with lock_path.open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with path.open("a+", newline="", encoding="utf-8") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                try:
+                    handle.seek(0)
+                    reader = csv.DictReader(handle)
+                    existing_fields = reader.fieldnames
+                    if existing_fields == old_fields:
+                        temp_path = None
+                        try:
+                            with tempfile.NamedTemporaryFile(
+                                mode="w", newline="", encoding="utf-8",
+                                dir=path.parent, prefix=f".{path.name}.", delete=False,
+                            ) as temp:
+                                temp_path = Path(temp.name)
+                                os.fchmod(temp.fileno(), os.fstat(handle.fileno()).st_mode & 0o7777)
+                                writer = csv.DictWriter(temp, fieldnames=fields)
+                                writer.writeheader()
+                                for old_row in reader:
+                                    if None in old_row or any(value is None for value in old_row.values()):
+                                        raise ValueError(f"Malformed CSV row in {path}")
+                                    writer.writerow(old_row)
+                                writer.writerows(rows)
+                            os.replace(temp_path, path)
+                        finally:
+                            if temp_path is not None and temp_path.exists():
+                                temp_path.unlink()
+                    else:
+                        if existing_fields is not None and existing_fields != fields:
+                            raise ValueError(f"Unexpected CSV columns in {path}: {existing_fields}")
+                        handle.seek(0, os.SEEK_END)
+                        writer = csv.DictWriter(handle, fieldnames=fields)
+                        if existing_fields is None:
+                            writer.writeheader()
+                        writer.writerows(rows)
+                        handle.flush()
+                finally:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    return path
 
 
 def compute_momentum_symbol_pnl_maps(
@@ -1360,6 +1520,10 @@ def build_eod_report_path(driver) -> Path:
     return _resolve_log_csv_path(default_name or "EODreports.csv", driver)
 
 
+def _eod_report_timestamp(minute_key: tuple[int, int, int, int, int]) -> str:
+    return datetime(*minute_key, tzinfo=NY_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _write_momentum_eod_report_if_needed(
     driver,
     minute_key: tuple[int, int, int, int, int],
@@ -1381,7 +1545,7 @@ def _write_momentum_eod_report_if_needed(
     rejected_counts = driver._collect_rejected_order_counts_by_symbol(known_status_by_id)
     pnl_by_symbol = account_snapshot.get("unrealized_pnl_by_symbol", {}) if isinstance(account_snapshot, dict) else {}
 
-    report_timestamp = driver._timestamp_from_bar_or_now()
+    report_timestamp = _eod_report_timestamp(minute_key)
     fieldnames = [
         "timestamp",
         "symbol",
@@ -1410,7 +1574,7 @@ def _write_momentum_eod_report_if_needed(
         rows.append(
             {
                 "timestamp": report_timestamp,
-                "symbol": str(getattr(driver, "_momentum_strategy_name", "master_driver") or "master_driver"),
+                "symbol": symbol_key,
                 "total_pnl_close": str(strategy_total_pnl_close),
                 "total_pnl_high": str(strategy_total_pnl_high),
                 "total_pnl_low": str(strategy_total_pnl_low),
@@ -1456,7 +1620,7 @@ def write_eod_report_if_needed(
     rejected_counts = driver._collect_rejected_order_counts_by_symbol(known_status_by_id)
     pnl_by_symbol = account_snapshot.get("unrealized_pnl_by_symbol", {}) if isinstance(account_snapshot, dict) else {}
 
-    report_timestamp = driver._timestamp_from_bar_or_now()
+    report_timestamp = _eod_report_timestamp(minute_key)
     fieldnames = [
         "timestamp",
         "symbol",
@@ -1626,7 +1790,7 @@ def write_pair_eod_report_if_needed(
         order_type_text = "none"
 
     row = {
-        "timestamp": driver._timestamp_from_bar_or_now(),
+        "timestamp": _eod_report_timestamp(minute_key),
         "symbol": f"{s1}_{s2}",
         "order_type": order_type_text,
         "stock_pnl": str(pair_stock_pnl),
@@ -1800,10 +1964,16 @@ def build_trade_blotter_owner(
     fieldnames: list[str] | None = None,
     excluded_fields: set[str] | None = None,
     field_renames: dict[str, str] | None = None,
+    script_config_file: str | None = None,
 ):
     date_suffix = datetime.now(NY_TZ).strftime("%Y%m%d")
     suffix = str(blotter_suffix or "blotter").strip()
-    blotter_path = Path(log_dir_name).expanduser() / f"{strategy_name}_{suffix}_{date_suffix}.csv"
+    if script_config_file is not None:
+        blotter_path = Path(refresh_order_daily_file_names(
+            log_dir_name, config_file=script_config_file or None,
+        )["blotter_file"])
+    else:
+        blotter_path = Path(log_dir_name).expanduser() / f"{strategy_name}_{suffix}_{date_suffix}.csv"
     blotter_path.parent.mkdir(parents=True, exist_ok=True)
 
     defaults = default_trade_blotter_config()
@@ -1821,10 +1991,18 @@ def build_trade_blotter_owner(
         _trade_blotter_logged_status_by_order_id={},
         _trade_blotter_logged_submission_keys=set(),
         _trade_blotter_logged_cancel_keys=set(),
+        _script_blotter_config_file=script_config_file,
     )
 
 
 def build_trade_blotter_path(driver) -> Path:
+    config_file = getattr(driver, "_script_blotter_config_file", None)
+    if config_file is not None:
+        path = refresh_order_daily_file_names(
+            driver.trading_state.log_dir_name, config_file=config_file or None,
+        )["blotter_file"]
+        driver._trade_blotter_path = Path(path)
+        return driver._trade_blotter_path
     date_suffix = datetime.now(NY_TZ).strftime("%Y%m%d")
     current_day_key = str(date_suffix)
     cached_day_key = str(getattr(driver, "_trade_blotter_day_key", "") or "")
@@ -2018,6 +2196,12 @@ def append_trade_blotter_row(driver, row: dict[str, Any], broker_payload: dict[s
     payload_fields: dict[str, Any] = {}
     if isinstance(broker_payload, dict):
         flatten_broker_payload("broker", broker_payload, payload_fields)
+    if getattr(driver, "_script_blotter_config_file", None) is not None:
+        append_script_trade_blotter_row(
+            build_trade_blotter_path(driver), {**payload_fields, **row},
+            event_type=str(row.get("type") or "trade"),
+        )
+        return
     payload_fields = normalize_blotter_payload_fields(driver, payload_fields)
 
     ensure_trade_blotter_fieldnames(driver, list(payload_fields.keys()))
@@ -2350,5 +2534,3 @@ def broker_message_from_payload(payload: dict[str, Any]) -> str:
 
 def blotter_event_type_from_status(status: str) -> str:
     return _blotter_event_type_from_status(status)
-
-

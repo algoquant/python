@@ -1,11 +1,72 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import math
 import os
 from datetime import datetime
 from pathlib import Path
 
 from dotenv import dotenv_values
+
+
+ScriptNamespace = argparse.Namespace
+ScriptRawDescriptionHelpFormatter = argparse.RawDescriptionHelpFormatter
+ScriptArgumentTypeError = argparse.ArgumentTypeError
+
+
+def add_config_file_argument(
+    parser: argparse.ArgumentParser,
+    *,
+    default: str | Path | None = ".env",
+    include_symbol_file: bool = True,
+    required: bool = False,
+) -> None:
+    parser.add_argument(
+        "--config_file",
+        "--env-file",
+        "--env_file",
+        dest="env_file",
+        metavar="CONFIG_FILE",
+        default=str(default) if default is not None else None,
+        required=required,
+        help="Path to the configuration file (--env-file and --env_file remain aliases).",
+    )
+    if include_symbol_file:
+        add_symbol_file_argument(parser)
+
+
+def parse_script_arguments(parser: argparse.ArgumentParser, argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse script arguments through the shared MachineTrader CLI helper."""
+    return parser.parse_args(argv)
+
+
+def parse_known_script_arguments(
+    parser: argparse.ArgumentParser,
+    argv: list[str] | None = None,
+) -> tuple[argparse.Namespace, list[str]]:
+    """Parse known script arguments while preserving unrecognized arguments."""
+    return parser.parse_known_args(argv)
+
+
+def normalize_script_argv(argv: list[str] | None = None) -> list[str]:
+    """Return normalized process arguments for shared script parsing."""
+    import sys
+
+    return list(sys.argv[1:] if argv is None else argv)
+
+
+def create_script_arg_parser(*args, **kwargs) -> argparse.ArgumentParser:
+    """Create a script ArgumentParser through the shared MachineTrader helper."""
+    return argparse.ArgumentParser(*args, **kwargs)
+
+
+def add_symbol_file_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--symbol-file-name", "--symbol_file_name", "--SYMBOL_FILE_NAME",
+        dest="symbol_file_name", metavar="CSV",
+        help="Symbols CSV; relative paths are resolved from the current directory.",
+    )
 
 
 def hhmm_to_minutes(hhmm: str) -> int:
@@ -116,6 +177,176 @@ def split_tokens(raw) -> list[str]:
     return [token.strip() for token in text.split() if token.strip()]
 
 
+def resolve_config_value(values, canonical: str, *legacy_names: str, default: str = "") -> str:
+    """Resolve a canonical configuration field with legacy aliases."""
+    for name in (canonical, *legacy_names):
+        if isinstance(values, dict):
+            raw = values.get(name)
+        else:
+            raw = None
+        text = str(raw or "").strip()
+        if text:
+            return text
+    return str(default or "").strip()
+
+
+def resolve_config_file(config_file: str | Path | None = None, values=None) -> str:
+    explicit = str(config_file or "").strip()
+    if explicit:
+        return explicit
+    return resolve_config_value(values, "CONFIG_FILE", "ENV_FILE_NAME")
+
+
+def resolve_source_dir(values=None, *, config_file: str | Path | None = None, default: str = "") -> str:
+    selected_values = values
+    if selected_values is None and config_file:
+        path = Path(config_file).expanduser()
+        selected_values = dotenv_values(path) if path.is_file() else {}
+    return resolve_config_value(
+        selected_values, "SOURCE_DIR", "SOURCE_DIR_NAME",
+        default=str(os.getenv("SOURCE_DIR") or os.getenv("SOURCE_DIR_NAME") or default).strip(),
+    )
+
+
+def resolve_log_dir(values=None, *, config_file: str | Path | None = None, default: str = "") -> str:
+    selected_values = values
+    if selected_values is None and config_file:
+        path = Path(config_file).expanduser()
+        selected_values = dotenv_values(path) if path.is_file() else {}
+    return resolve_config_value(
+        selected_values,
+        "LOG_DIR",
+        "LOG_DIR_NAME",
+        "STRATEGY_LOG_DIR",
+        "STRATEGY_LOG_DIR_NAME",
+        "log_dir",
+        "log_dir_name",
+        default=str(os.getenv("LOG_DIR") or os.getenv("LOG_DIR_NAME") or default).strip(),
+    )
+
+
+def resolve_output_path(config_file: str | Path, filename: str | Path) -> Path:
+    """Resolve an output filename under LOG_DIR from the selected config file."""
+    path = Path(filename).expanduser()
+    if path.is_absolute():
+        return path
+    log_dir = resolve_log_dir(config_file=config_file, default=".")
+    output_dir = Path(log_dir).expanduser()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return output_dir / path
+
+
+def _script_symbols_file(values, env_file: str | Path | None) -> Path | None:
+    raw_path = str(values.get("SYMBOL_FILE_NAME") or "").strip()
+    if not raw_path:
+        return None
+    path = Path(raw_path).expanduser()
+    if not path.is_absolute() and env_file:
+        path = Path(env_file).expanduser().resolve().parent / path
+    return path
+
+
+def _load_script_symbols_file(symbols_file: Path) -> list[str]:
+    from .ohlc import load_symbols_file
+
+    symbols = load_symbols_file(symbols_file)
+    if not symbols:
+        raise ValueError(f"No symbols found in SYMBOL_FILE_NAME: {symbols_file}")
+    return symbols
+
+
+def resolve_script_symbols_from_values(
+    cli_symbols, values, env_file: str | Path | None = None, *, cli_symbol_file: str | Path | None = None,
+) -> list[str]:
+    """Resolve script symbols without consulting unrelated process variables."""
+    symbols = [token.upper() for value in (cli_symbols or []) for token in split_tokens(value)]
+    if symbols:
+        return list(dict.fromkeys(symbols))
+    symbols_file = Path(cli_symbol_file).expanduser() if cli_symbol_file else _script_symbols_file(values, env_file)
+    if symbols_file:
+        return _load_script_symbols_file(symbols_file)
+    return list(dict.fromkeys(token.upper() for token in split_tokens(values.get("STRATEGY_SYMBOLS"))))
+
+
+def resolve_script_symbols(
+    cli_symbols, env_file: str | Path | None, *, cli_symbol_file: str | Path | None = None,
+) -> list[str]:
+    symbols = resolve_script_symbols_from_values(cli_symbols, {}, cli_symbol_file=cli_symbol_file)
+    if symbols:
+        return symbols
+    path = Path(env_file).expanduser() if env_file else None
+    values = dotenv_values(path) if path is not None and path.is_file() else {}
+    return resolve_script_symbols_from_values([], values, path)
+
+
+def resolve_script_symbol(
+    cli_symbol: str | None, env_file: str | Path | None, *, cli_symbol_file: str | Path | None = None,
+) -> str | None:
+    symbols = resolve_script_symbols([cli_symbol] if cli_symbol else [], env_file, cli_symbol_file=cli_symbol_file)
+    return symbols[0] if symbols else None
+
+
+def resolve_script_quantities(
+    symbols: list[str], env_file: str | Path | None, *, cli_quantities: dict[str, float] | None = None,
+    cli_symbol_file: str | Path | None = None,
+) -> dict[str, float]:
+    """Resolve explicit, CSV, then matching configured quantities."""
+    selected = {symbol.upper() for symbol in symbols}
+    quantities: dict[str, float] = {}
+
+    def add_quantity(symbol: str, raw, source: str) -> None:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid quantity for {symbol} in {source}") from exc
+        if not math.isfinite(value) or value == 0:
+            raise ValueError(f"Quantity for {symbol} in {source} must be finite and non-zero")
+        quantities[symbol] = value
+
+    for symbol, value in (cli_quantities or {}).items():
+        symbol = symbol.upper()
+        if symbol in selected:
+            add_quantity(symbol, value, "CLI")
+    if selected <= quantities.keys():
+        return quantities
+
+    path = Path(env_file).expanduser() if env_file else None
+    values = dotenv_values(path) if path is not None and path.is_file() else {}
+    files = [
+        Path(cli_symbol_file).expanduser() if cli_symbol_file else None,
+        _script_symbols_file(values, path),
+    ]
+    for symbols_file in files:
+        if symbols_file is None or selected <= quantities.keys():
+            continue
+        _load_script_symbols_file(symbols_file)
+        with symbols_file.open(newline="", encoding="utf-8-sig") as file:
+            reader = csv.reader(file)
+            header = next(reader)
+            quantity_columns = [
+                index for index, name in enumerate(header)
+                if name.strip().lower() in {"quantity", "qty", "shares", "amount"}
+            ]
+            if len(quantity_columns) > 1:
+                raise ValueError(f"Multiple quantity columns in {symbols_file}")
+            if quantity_columns:
+                index = quantity_columns[0]
+                for row in reader:
+                    if not row:
+                        continue
+                    symbol = row[0].strip().upper()
+                    if symbol not in selected or symbol in quantities or index >= len(row) or not row[index].strip():
+                        continue
+                    add_quantity(symbol, row[index].strip(), symbols_file)
+
+    if not selected <= quantities.keys() and str(values.get("STRATEGY_QUANTITY") or "").strip():
+        env_symbols, env_quantities = resolve_symbol_quantity_map_from_env(str(path) if path else None)
+        for symbol in env_symbols:
+            if symbol in selected and symbol not in quantities:
+                add_quantity(symbol, env_quantities[symbol], "STRATEGY_QUANTITY")
+    return quantities
+
+
 def resolve_symbol_quantity_map_from_env(
     env_file: str | None,
     *,
@@ -204,13 +435,20 @@ def create_common_driver_arg_parser(
     limit_spread_help: str,
     eod_flatten_help: str,
     message_file_help: str,
+    config_file_option: bool = False,
+    require_config_file: bool = False,
 ) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("symbols", nargs="*", help=symbols_help)
     parser.add_argument("--strategy", action="append", default=[], help="Strategy function spec in module:function format. Repeat flag for multiple strategies.")
     parser.add_argument("--strategy-bundle", action="append", default=[], help="Named strategy bundle from strategy_registry.py (for example: core, bollinger, tanaka).")
     parser.add_argument("--data-proxy-url", default=os.getenv("DATA_PROXY_URL", "ws://localhost:8765"))
-    parser.add_argument("--env-file", default="")
+    add_config_file_argument(
+        parser,
+        default=None if require_config_file else "",
+        include_symbol_file=config_file_option,
+        required=require_config_file,
+    )
     parser.add_argument("--preflight-timeout", type=float, default=10.0)
     parser.add_argument("--preflight-bars-timeout", type=float, default=60.0)
     parser.add_argument("--preflight-connect-only", action="store_true", help="Only verify websocket connectivity during preflight; do not require immediate bar events.")
@@ -248,13 +486,15 @@ def create_data_proxy_arg_parser(
     *,
     default_env_file: str | Path,
     description: str = "Alpaca WebSocket proxy for bar relaying",
+    config_file_option: bool = False,
 ) -> argparse.ArgumentParser:
     parser = create_common_driver_arg_parser(
         description=description,
-        symbols_help="Symbols expected from proxy stream. If not provided, reads DATA_SYMBOLS from env file (falls back to STRATEGY_SYMBOL).",
+        symbols_help="Symbols expected from proxy stream. If omitted, uses SYMBOL_FILE_NAME or STRATEGY_SYMBOLS from the config file.",
         limit_spread_help="Unused in live_data_proxy.py.",
         eod_flatten_help="Unused in live_data_proxy.py.",
         message_file_help="Unused in live_data_proxy.py.",
+        config_file_option=config_file_option,
     )
     parser.set_defaults(env_file=str(default_env_file))
     parser.add_argument("--force", action="store_true", help="Break stale lock file if PID is no longer running.")
@@ -265,7 +505,7 @@ def parse_stream_bars_single_args(argv: list[str] | None = None) -> argparse.Nam
     parser = argparse.ArgumentParser(description="Stream bars from local websocket proxy.")
     parser.add_argument("symbol", nargs="?", help="Ticker symbol, e.g. SPY")
     parser.add_argument("--nofile", action="store_true", help="Print bars only, do not write CSV")
-    parser.add_argument("--env-file", type=str, default=".env", help="Path to environment file (default: .env)")
+    add_config_file_argument(parser)
     return parser.parse_args(argv)
 
 
@@ -282,12 +522,7 @@ def create_liquidate_positions_limit_arg_parser(*, default_env_file: str | Path)
         default=None,
         help="Limit spread override. If omitted, reads STRATEGY_LIMIT_SPREAD/LIMIT_SPREAD from env file.",
     )
-    parser.add_argument(
-        "--env-file",
-        type=str,
-        default=str(default_env_file),
-        help="Path to env file containing ALPACA_TRADE_KEY/SECRET and ALPACA_DATA_KEY/SECRET.",
-    )
+    add_config_file_argument(parser, default=default_env_file)
     parser.add_argument(
         "--bar-poll-seconds",
         type=float,
@@ -333,6 +568,15 @@ def parse_liquidate_positions_limit_runtime(
 
 
 __all__ = [
+    "ScriptNamespace",
+    "ScriptRawDescriptionHelpFormatter",
+    "ScriptArgumentTypeError",
+    "add_config_file_argument",
+    "add_symbol_file_argument",
+    "parse_script_arguments",
+    "parse_known_script_arguments",
+    "normalize_script_argv",
+    "create_script_arg_parser",
     "create_common_driver_arg_parser",
     "create_data_proxy_arg_parser",
     "create_liquidate_positions_limit_arg_parser",
@@ -346,9 +590,18 @@ __all__ = [
     "parse_hhmm_or_default",
     "resolve_close_minutes",
     "resolve_symbols_from_args",
+    "resolve_script_symbol",
+    "resolve_script_symbols",
+    "resolve_script_symbols_from_values",
+    "resolve_script_quantities",
     "warn_ignored_pair_cli_symbols",
     "resolve_symbol_quantity_map_from_env",
     "resolve_symbols_and_quantity_map_from_args",
     "resolve_symbols_from_env",
+    "resolve_config_value",
+    "resolve_config_file",
+    "resolve_source_dir",
+    "resolve_log_dir",
+    "resolve_output_path",
     "split_tokens",
 ]

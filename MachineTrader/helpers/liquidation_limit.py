@@ -11,6 +11,7 @@ from alpaca.data.enums import DataFeed
 from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import GetOrdersRequest, LimitOrderRequest
 from MachineTrader.helpers.alpacasdk import AlpacAPI
+from MachineTrader.helpers.parse_args import resolve_log_dir
 from MachineTrader.helpers.broker_orders import (
     cancel_conflicting_opposite_orders,
     compute_limit_price,
@@ -20,6 +21,7 @@ from MachineTrader.helpers.broker_orders import (
     resolve_insufficient_qty_retry,
 )
 from MachineTrader.helpers.file_handlers import (
+    append_trade_blotter_row,
     build_trade_blotter_owner,
     clear_persisted_position_queues,
     record_broker_order_update,
@@ -35,9 +37,16 @@ from MachineTrader.helpers.live_data import (
     resolve_data_proxy_url,
     stream_proxy_events,
 )
+from MachineTrader.helpers.market_data import market_data_error, resolve_iex_data_credentials
 from MachineTrader.helpers.setup_strat import read_env_file_if_changed
 
 PROXY_INITIAL_SNAPSHOT_TIMEOUT_SECONDS = 65.0
+
+
+def _record_trade_error(owner, error, *, symbol="", order_id=""):
+    append_trade_blotter_row(owner, {
+        "type": "error", "symbol": symbol, "order_id": order_id, "message": str(error),
+    })
 
 
 def _resolve_limit_spread(limit_spread: float | None, env_values: dict[str, Any]) -> float:
@@ -79,6 +88,7 @@ def _fetch_alpaca_fallback_data(
     env_file: str,
     alpaca_sdk: AlpacAPI,
     data_client: Any | None,
+    selected_feed: DataFeed | None = None,
     print_fn,
 ):
     if not symbols:
@@ -89,12 +99,14 @@ def _fetch_alpaca_fallback_data(
             env_file=env_file,
             DATA_KEY="ALPACA_DATA_KEY",
             DATA_SECRET="ALPACA_DATA_SECRET",
+            credentials=resolve_iex_data_credentials(selected_feed, env_file),
         )
         data_client = alpaca_sdk.get_data_client()
 
     data_feed, latest_bar_req, latest_bars, latest_quotes = latest_alpaca_market_data_with_feed_fallback(
         data_client=data_client,
         symbols=symbols,
+        selected_feed=selected_feed,
         print_fn=print_fn,
     )
     return data_client, data_feed, latest_bar_req, latest_bars, latest_quotes
@@ -119,10 +131,7 @@ def _cancel_submitted_orders(
         if is_terminal_order_status(status_text):
             print_fn("ℹ️ ", f"Skipping cancel for order id={order_id}; status={status_text}.")
             if order_snapshot is not None:
-                try:
-                    record_broker_order_update(blotter_owner, order_snapshot)
-                except Exception:
-                    pass
+                record_broker_order_update(blotter_owner, order_snapshot)
             continue
 
         if order_snapshot is not None:
@@ -141,12 +150,14 @@ def _cancel_submitted_orders(
             trading_client.cancel_order_by_id(order_id)
         except Exception as exc:
             print_fn("⚠️ ", f"Failed to cancel prior submitted order id={order_id}: {exc}")
+            _record_trade_error(blotter_owner, exc, order_id=order_id)
 
         try:
             updated_order = trading_client.get_order_by_id(order_id)
-            record_broker_order_update(blotter_owner, updated_order)
         except Exception:
             pass
+        else:
+            record_broker_order_update(blotter_owner, updated_order)
 
 
 def _cancel_open_limit_orders(
@@ -199,10 +210,7 @@ def _cancel_open_limit_orders(
         if is_terminal_order_status(latest_status_text):
             print_fn("ℹ️ ", f"Skipping cancel for order id={order_id}; status={latest_status_text}.")
             if latest_order is not None:
-                try:
-                    record_broker_order_update(blotter_owner, latest_order)
-                except Exception:
-                    pass
+                record_broker_order_update(blotter_owner, latest_order)
             continue
 
         try:
@@ -211,12 +219,14 @@ def _cancel_open_limit_orders(
             print_fn("🧹 ", f"Canceled open limit order id={order_id} symbol={order_symbol}")
         except Exception as exc:
             print_fn("⚠️ ", f"Failed to cancel open limit order id={order_id} symbol={order_symbol}: {exc}")
+            _record_trade_error(blotter_owner, exc, symbol=order_symbol, order_id=order_id)
 
         try:
             updated_order = trading_client.get_order_by_id(order_id)
-            record_broker_order_update(blotter_owner, updated_order)
         except Exception:
             pass
+        else:
+            record_broker_order_update(blotter_owner, updated_order)
 
     if canceled_limit_count > 0:
         print_fn("✅ ", f"Canceled {canceled_limit_count} open limit order(s) before liquidation submits.")
@@ -230,6 +240,7 @@ def liquidate_positions_with_limit_loop(
     limit_spread: float | None = None,
     bar_poll_seconds: float = 1.0,
     data_proxy_url: str | None = None,
+    selected_feed: DataFeed | None = None,
     symbols: list[str] | None = None,
     alpaca_sdk: AlpacAPI | None = None,
     trading_client: Any | None = None,
@@ -257,11 +268,11 @@ def liquidate_positions_with_limit_loop(
     poll_seconds = max(0.2, float(bar_poll_seconds))
 
     strategy_name = str(env_values.get("STRATEGY_NAME", "") or "").strip() or "liquidate_positions"
-    log_dir_name = str(env_values.get("LOG_DIR_NAME", "") or os.getenv("LOG_DIR_NAME", "") or "logs").strip()
+    log_dir_name = resolve_log_dir(env_values, default="logs")
     blotter_owner = build_trade_blotter_owner(
         strategy_name=strategy_name,
         log_dir_name=log_dir_name,
-        blotter_suffix="blotterliquid",
+        script_config_file=env_file_text,
     )
 
     if alpaca_sdk is None:
@@ -458,13 +469,14 @@ def liquidate_positions_with_limit_loop(
                         env_file=env_file_text,
                         alpaca_sdk=alpaca_sdk,
                         data_client=data_client,
+                        selected_feed=selected_feed,
                         print_fn=print_fn,
                     )
                 except Exception as exc:
-                    fatal_error = str(exc)
+                    fatal_error = str(market_data_error("liquidation fallback", exc))
                     print_fn(
                         "❌ ",
-                        f"Proxy, SIP, and IEX market data are unavailable; exiting without canceling or "
+                        f"Proxy and Alpaca market data are unavailable; exiting without canceling or "
                         f"submitting orders: {fatal_error}",
                     )
                     break
@@ -541,7 +553,21 @@ def liquidate_positions_with_limit_loop(
                     f"reference_price={reference_price:.2f}, limit_price={limit_price:.2f}",
                 )
 
-                canceled_conflicts = cancel_conflicting_opposite_orders(trading_client, symbol, side, print_fn=print_fn)
+                def record_conflict_cancel(order):
+                    record_trade_cancel_request(
+                        blotter_owner, symbol=symbol, qty=float(getattr(order, "qty", 0) or 0),
+                        order_type=enum_text(getattr(order, "type", "")),
+                        price=getattr(order, "limit_price", None),
+                        message="cancel conflicting order before liquidation", order=order,
+                    )
+
+                def record_conflict_error(order, error):
+                    _record_trade_error(blotter_owner, error, symbol=symbol, order_id=str(order.id))
+
+                canceled_conflicts = cancel_conflicting_opposite_orders(
+                    trading_client, symbol, side, print_fn=print_fn,
+                    on_cancel=record_conflict_cancel, on_error=record_conflict_error,
+                )
                 if canceled_conflicts > 0:
                     print_fn(
                         "✅ ",
@@ -553,20 +579,28 @@ def liquidate_positions_with_limit_loop(
                 try:
                     submitted_order = trading_client.submit_order(order_data=request)
                 except Exception as exc:
+                    _record_trade_error(blotter_owner, exc, symbol=symbol)
                     error_text = str(exc).lower()
                     if "opposite side market/stop order exists" in error_text:
                         print_fn(
                             "⚠️ ",
                             f"Wash-trade conflict reported for {symbol}; rechecking and canceling opposite-side market/stop orders, then retrying once.",
                         )
-                        canceled_retry = cancel_conflicting_opposite_orders(trading_client, symbol, side, print_fn=print_fn)
+                        canceled_retry = cancel_conflicting_opposite_orders(
+                            trading_client, symbol, side, print_fn=print_fn,
+                            on_cancel=record_conflict_cancel, on_error=record_conflict_error,
+                        )
                         if canceled_retry > 0:
                             print_fn(
                                 "✅ ",
                                 f"Canceled {canceled_retry} additional conflicting order(s) for {symbol} before retry.",
                             )
                         time.sleep(0.5)
-                        submitted_order = trading_client.submit_order(order_data=request)
+                        try:
+                            submitted_order = trading_client.submit_order(order_data=request)
+                        except Exception as retry_error:
+                            _record_trade_error(blotter_owner, retry_error, symbol=symbol)
+                            raise
                     else:
                         rejection_payload = parse_submit_rejection(symbol, side, exc)
                         if bool(rejection_payload.get("is_insufficient_qty", False)):
@@ -603,7 +637,11 @@ def liquidate_positions_with_limit_loop(
                                 extended_hours=True,
                                 time_in_force=TimeInForce.DAY,
                             )
-                            submitted_order = trading_client.submit_order(order_data=retry_request)
+                            try:
+                                submitted_order = trading_client.submit_order(order_data=retry_request)
+                            except Exception as retry_error:
+                                _record_trade_error(blotter_owner, retry_error, symbol=symbol)
+                                raise
                         else:
                             print_fn(
                                 "⚠️ ",

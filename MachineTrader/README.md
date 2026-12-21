@@ -8,10 +8,10 @@ The package lives at:
 /Users/jerzy/Develop/Python/MachineTrader
 ```
 
-The project metadata lives one directory above it:
+The project metadata lives in the package root:
 
 ```text
-/Users/jerzy/Develop/Python/pyproject.toml
+/Users/jerzy/Develop/Python/MachineTrader/pyproject.toml
 ```
 
 ## Overview
@@ -27,10 +27,10 @@ A strategy is intended to work with the same context whether its bars come from 
 
 ## Installation
 
-From the Python project root:
+From the MachineTrader project root:
 
 ```bash
-cd /Users/jerzy/Develop/Python
+cd /Users/jerzy/Develop/Python/MachineTrader
 python3 -m pip install -e .
 ```
 
@@ -42,18 +42,67 @@ python3 -m pip install --dry-run --no-deps -e .
 
 The package requires Python 3.10 or newer. Its declared dependencies include:
 
-- `alpaca-py`
+- `alpaca-py>=0.45.0`
 - `numpy`
 - `pandas`
 - `python-dotenv`
 - `websockets`
 
+The Alpaca asset and market-data scripts use `alpaca-py`, not the deprecated
+`alpaca-trade-api` package. `get_equities.py` also requires
+`mysql-connector-python` and a configured MySQL database.
+
 After installation, the package can be imported from any working directory:
 
 ```python
 from MachineTrader.helpers.master_driver_core import MasterDriver
-from MachineTrader.master_momentum import MasterMomentumDriver
+from MachineTrader.strategies.master_momentum import MasterMomentumDriver
 ```
+
+### Market-data feeds
+
+Scripts that request Alpaca stock data select the feed from `--feed`, then
+`DATA_FEED` in the selected `--config_file`, and otherwise use `iex`. Supported
+values are `iex` and `sip`. For example:
+
+```bash
+python3 scripts/get_live_prices.py SPY --feed sip --config_file /path/to/.env
+```
+
+For IEX, scripts use `ALPACA_TRADE_KEY` and `ALPACA_TRADE_SECRET` from the
+selected configuration file for market data. Both must be present; inherited
+environment variables and data-specific keys do not replace them. SIP retains
+its existing data credential behavior.
+
+Scripts report Alpaca market-data errors and stop rather than retrying or
+placing orders with missing prices. Restart a streaming script or proxy after
+resolving the problem. The fail-fast SDK stream uses alpaca-py's internal stream
+loop because its public loop retries errors; verify compatibility when
+upgrading alpaca-py.
+
+Changing the feed can change market prices and trading decisions. The live data
+proxy reads its feed at startup; restart it after changing `DATA_FEED`.
+For compatibility, `--env-file` and `--env_file` remain aliases for `--config_file`.
+
+### Script symbols
+
+Symbol-driven scripts select symbols from CLI arguments, then the CSV specified
+by `--symbol-file-name` (also `--symbol_file_name` or `--SYMBOL_FILE_NAME`),
+then `SYMBOL_FILE_NAME` in the selected configuration file, then its
+`STRATEGY_SYMBOLS`. CSV files have a header and symbols in their first column.
+CLI paths are relative to the current directory; config-file paths are relative
+to the configuration file's directory. An unreadable or empty selected CSV is an
+error. Single-symbol scripts use the first configured symbol.
+
+For scripts requiring quantities, CLI quantities override matching entries in
+the CLI CSV, then the config-file CSV, then `STRATEGY_QUANTITY`. CSV quantity
+columns may be named `quantity`, `qty`, `shares`, or `amount`.
+When no symbols are specified or configured,
+liquidation scripts retain their all-positions behavior.
+`get_orders.py` instead retrieves all open orders in the configured account
+when no CLI symbols or symbol CSV are supplied; it does not apply configured
+strategy symbols. It reads trading credentials from the selected config file
+and saves `open_orders_YYYYMMDD.csv` in its log directory.
 
 ## Package layout
 
@@ -61,56 +110,10 @@ from MachineTrader.master_momentum import MasterMomentumDriver
 MachineTrader/
 ├── __init__.py
 ├── confirm_stream_owner.py
-├── master_driver.py
-├── master_momentum.py
-├── master_backtest.py
-├── master_pairs.py
-├── strategy_registry.py
-├── strat_bollinger_bars.py
-├── strat_bollinger_bars_ema.py
-├── strat_bollinger_limit.py
-├── strat_cross.py
-├── strat_ratchet.py
-├── strat_trend.py
-├── strat_trendfromopen.py
-├── strat_trendpreopen.py
-├── strat_ratchet_single.py
-├── strat_smoke_noop.py
-├── strat_tanaka.py
-└── helpers/
-    ├── alpacasdk.py
-    ├── api_parsing.py
-    ├── api_responses.py
-    ├── args.py
-    ├── auth.py
-    ├── backtest_sim.py
-    ├── broker_orders.py
-    ├── calc_ema_class.py
-    ├── calc_pnls.py
-    ├── common_driver.py
-    ├── confirmation_stream.py
-    ├── driver_common.py
-    ├── driver_entrypoint_helpers.py
-    ├── driver_state_helpers.py
-    ├── file_handlers.py
-    ├── file_writing_helpers.py
-    ├── heartbeat.py
-    ├── liquidation_limit.py
-    ├── live_data.py
-    ├── markets.py
-    ├── master_driver_core.py
-    ├── master_driver_execution.py
-    ├── master_driver_orders.py
-    ├── metadata.py
-    ├── mt_file_handlers.py
-    ├── ohlc.py
-    ├── order_management.py
-    ├── pair_helpers.py
-    ├── parse_args.py
-    ├── setup_strat.py
-    ├── strategy_registry.py
-    ├── timestamp_utils.py
-    └── utils.py
+├── pyproject.toml
+├── helpers/
+├── scripts/
+└── strategies/
 ```
 
 ## Driver architecture
@@ -164,28 +167,28 @@ machinetrader-pairs
 The equivalent module commands are useful during development:
 
 ```bash
-cd /Users/jerzy/Develop/Python
+cd /Users/jerzy/Develop/Python/MachineTrader
 
-python3 -m MachineTrader.master_driver SPY \
-    --strategy strat_bollinger_bars:call_back \
-    --env-file /Users/jerzy/Develop/trading/config/.env_strategy
+python3 -m MachineTrader.strategies.master_driver SPY \
+    --strategy MachineTrader.strategies.strat_bollinger_bars:call_back \
+    --config_file /Users/jerzy/Develop/trading/config/.env_strategy
 
-python3 -m MachineTrader.master_momentum \
-    --strategy strat_trend:call_back \
-    --env-file /Users/jerzy/Develop/trading/config/.env_momentum_trend
+python3 -m MachineTrader.strategies.master_momentum \
+    --strategy MachineTrader.strategies.strat_trend:call_back \
+    --config_file /Users/jerzy/Develop/trading/config/.env_momentum_trend
 
-python3 -m MachineTrader.master_pairs \
-    --strategy strat_ratchet_single:call_back \
-    --env-file /Users/jerzy/Develop/trading/config/.env_pairs
+python3 -m MachineTrader.strategies.master_pairs \
+    --strategy MachineTrader.strategies.strat_ratchet_single:call_back \
+    --config_file /Users/jerzy/Develop/trading/config/.env_pairs
 ```
 
 Inspect the exact options before running a driver:
 
 ```bash
-python3 -m MachineTrader.master_driver --help
-python3 -m MachineTrader.master_momentum --help
-python3 -m MachineTrader.master_backtest --help
-python3 -m MachineTrader.master_pairs --help
+python3 -m MachineTrader.strategies.master_driver --help
+python3 -m MachineTrader.strategies.master_momentum --help
+python3 -m MachineTrader.strategies.master_backtest --help
+python3 -m MachineTrader.strategies.master_pairs --help
 ```
 
 ## Live driver
@@ -201,9 +204,9 @@ The live driver consumes bars from the configured data proxy and sends orders th
 Example:
 
 ```bash
-python3 -m MachineTrader.master_driver SPY \
-    --strategy strat_ratchet_single:call_back \
-    --env-file /Users/jerzy/Develop/trading/config/.env_ratchet_spy
+python3 -m MachineTrader.strategies.master_driver SPY \
+    --strategy MachineTrader.strategies.strat_ratchet_single:call_back \
+    --config_file /Users/jerzy/Develop/trading/config/.env_ratchet_spy
 ```
 
 A strategy request does not submit an Alpaca order directly. The driver applies execution policy, including market-versus-limit choice, order tracking, cancellation, sign-flip handling, and broker-confirmation processing.
@@ -215,9 +218,9 @@ Do not use live credentials for a first import or syntax check. Use the no-op st
 `master_momentum.py` is intended for a portfolio of symbols. The environment file normally supplies the symbol universe and per-symbol quantities. The momentum strategy calculates indicators for the complete bar snapshot, and the driver executes the returned deltas.
 
 ```bash
-python3 -m MachineTrader.master_momentum \
-    --strategy strat_trend:call_back \
-    --env-file /Users/jerzy/Develop/trading/config/.env_momentum_trend
+python3 -m MachineTrader.strategies.master_momentum \
+    --strategy MachineTrader.strategies.strat_trend:call_back \
+    --config_file /Users/jerzy/Develop/trading/config/.env_momentum_trend
 ```
 
 The driver compares each new target with the local position maintained from broker confirmations. It must not repeatedly accumulate the same target delta while an earlier order is pending or rejected.
@@ -242,9 +245,9 @@ The pair driver calculates the synthetic bar from the configured quantities and 
 `master_backtest.py` reuses the momentum driver and replaces the live data source and broker with historical bars and a simulated broker.
 
 ```bash
-python3 -m MachineTrader.master_backtest \
-    --strategy strat_trend:call_back \
-    --env-file /Users/jerzy/Develop/trading/config/.env_momentum_trend \
+python3 -m MachineTrader.strategies.master_backtest \
+    --strategy MachineTrader.strategies.strat_trend:call_back \
+    --config_file /Users/jerzy/Develop/trading/config/.env_momentum_trend \
     --date 2026-09-04
 ```
 
@@ -287,9 +290,9 @@ module_name:function_name
 Examples:
 
 ```text
-strat_ratchet_single:call_back
-strat_trend:call_back
-strat_smoke_noop:call_back
+MachineTrader.strategies.strat_ratchet_single:call_back
+MachineTrader.strategies.strat_trend:call_back
+MachineTrader.strategies.strat_smoke_noop:call_back
 ```
 
 A callback receives a `StrategyContext`. It can use the current bar, strategy parameters, local positions, and indicator state. A callback returns one of the supported forms:
@@ -369,6 +372,28 @@ The driver is responsible for:
 
 ## Environment configuration
 
+## Trade blotters
+
+Standalone scripts append trade submissions, confirmations, cancellations and
+trade errors to one dated CSV:
+`blotter_YYYYMMDD.csv` in `LOG_DIR` from the selected `--config_file`.
+If the file exists, new rows are appended; the `event` column identifies the
+kind of record. Market-data exports and strategy inventory files remain separate.
+
+`scripts/submit_order.py` connects to `TRADE_PROXY_URL` before submitting,
+starting the shared confirmation owner when the address is not listening. It
+records streamed updates for its order and waits until a terminal event; it
+does not poll order status. This workflow is also available through the shared
+`submit_order_with_confirmations` helper. A stream interruption stops the script with an
+error because missed updates cannot be replayed. Check the order before
+retrying. The owner must use the same trading account as the selected config;
+the fanout does not verify account identity. Restart an older owner if it
+cannot report upstream readiness. Readiness tracking uses alpaca-py's internal
+stream methods; verify compatibility when upgrading alpaca-py.
+
+Strategy processes append to `STRATEGY_NAME_blotter_YYYYMMDD.csv` using the
+same shared blotter helpers.
+
 A strategy environment file normally contains credentials, symbols, timing, indicator parameters, and output paths. Common parameters include:
 
 ```text
@@ -377,7 +402,7 @@ DATA_SECRET=...
 TRADE_KEY=...
 TRADE_SECRET=...
 DATA_PROXY_URL=ws://localhost:8765
-LOG_DIR_NAME=/Users/jerzy/Develop/trading/logs
+LOG_DIR=/Users/jerzy/Develop/trading/logs
 STRATEGY_NAME=Ratchet
 STRATEGY_SYMBOLS=SPY,NVDA
 STRATEGY_QUANTITY=1,1
@@ -405,6 +430,15 @@ Live and replay drivers can write several classes of output under the configured
 
 Backtests should write under a separate backtest output directory. Never use a live data or live log directory as a throwaway test target.
 
+Strategy EOD reports append to `LOG_DIR/STRATEGY_NAME_EODreports.csv`, unless
+an explicit EOD report path is configured. Live drivers write them five minutes
+after the exchange close on trading days, including early closes, independently
+of bar arrivals, the strategy end time, and EOD liquidation. If started later,
+the driver writes the report on startup. Each running driver writes at most once
+per day; restarting it can append another report. Positions and PnL use the
+local position queue and most recently available prices. Backtests advance their
+simulated clock to the same reporting time even when no bar arrives then.
+
 ## Safe development workflow
 
 Before changing a driver:
@@ -419,13 +453,13 @@ Before changing a driver:
 Useful checks:
 
 ```bash
-cd /Users/jerzy/Develop/Python
-python3 -m py_compile MachineTrader/*.py MachineTrader/helpers/*.py
+cd /Users/jerzy/Develop/Python/MachineTrader
+python3 -m py_compile *.py helpers/*.py strategies/*.py
 python3 -m pip install --dry-run --no-deps -e .
-python3 -m MachineTrader.master_driver --help
-python3 -m MachineTrader.master_momentum --help
-python3 -m MachineTrader.master_backtest --help
-python3 -m MachineTrader.master_pairs --help
+python3 -m MachineTrader.strategies.master_driver --help
+python3 -m MachineTrader.strategies.master_momentum --help
+python3 -m MachineTrader.strategies.master_backtest --help
+python3 -m MachineTrader.strategies.master_pairs --help
 ```
 
 ## Migration status
@@ -434,8 +468,8 @@ The package conversion is being performed incrementally to protect live executio
 
 Completed first-stage work:
 
-- added `pyproject.toml` at the Python project root;
-- added package discovery for `MachineTrader*`;
+- made `MachineTrader/` a standalone project with its own `pyproject.toml`;
+- configured setuptools to package `MachineTrader`, `MachineTrader.helpers`, and `MachineTrader.strategies` from this project root;
 - added editable-install driver entry points;
 - moved selected shared driver behavior into `helpers/common_driver.py`;
 - kept existing driver module names and CLI commands compatible; and

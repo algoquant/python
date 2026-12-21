@@ -1,0 +1,5 @@
+[console_scripts]
+machinetrader-backtest = MachineTrader.strategies.master_backtest:main
+machinetrader-live = MachineTrader.strategies.master_driver:main
+machinetrader-momentum = MachineTrader.strategies.master_momentum:main
+machinetrader-pairs = MachineTrader.strategies.master_pairs:main

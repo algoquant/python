@@ -52,6 +52,3 @@ LOG_DIRECTORY = ./logs
 ENABLE_CSV_LOGGING = true
 
 # Supabase configuration
-SUPABASE_URL=
-SUPABASE_KEY=
-SUPABASE_USER_ID=

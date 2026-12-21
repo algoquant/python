@@ -29,6 +29,12 @@ Submit a limit order in the background\
   --config_file /Users/jerzy/Develop/trading/config/config_example > submit_order.log 2>&1 &
 View progress with tail -f submit_order.log
 
+Submit an option order\
+  python3 submit_order.py XLK --order-type option --side buy --shares 1 --option-type call --strike 164 --expiration 2026-12-24 --position-intent buy_to_open --config_file /Users/jerzy/Develop/trading/config/config_example
+
+Submit an option limit order (choose an available contract)\
+  python3 submit_order.py SPY --order-type option --side buy --shares 1 --option-type call --strike 730 --expiration 2027-01-15 --position-intent buy_to_open --price 2.50 --config_file /Users/jerzy/Develop/trading/config/config_example
+
 
 Start the trade confirm stream:\
   python3 -m MachineTrader.confirm_stream_owner --config_file /Users/jerzy/Develop/trading/config/config_example

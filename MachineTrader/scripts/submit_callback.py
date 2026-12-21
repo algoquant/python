@@ -11,11 +11,20 @@ Example::
 
     python3 submit_callback.py SPY limit buy 1 0.5 --config_file /path/to/config.env
     python3 submit_callback.py SPY --side buy --shares 1 --price 730.5 --config_file /path/to/config.env
+    python3 submit_callback.py SPY --order-type option --side sell --shares 1 --option-type call --strike 730 --expiration 2027-01-15 --position-intent sell_to_close --price 2.5 --config_file /path/to/config.env
+
+For options, --shares is a whole number of contracts. --price sets a limit
+price per underlying share; without it the option order is a market order.
+--position-intent selects buy_to_open (open/increase a long), sell_to_close
+(reduce/close a long), sell_to_open (open/increase a short), or buy_to_close
+(reduce/close a short). The intent must match --side and applies to calls and puts.
+The broker validates positions and account permissions.
 """
 
 import asyncio
 from datetime import datetime
 from functools import partial
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from MachineTrader.helpers.parse_args import (
@@ -25,7 +34,10 @@ from MachineTrader.helpers.parse_args import (
     resolve_submit_order_inputs,
 )
 from MachineTrader.helpers.alpacasdk import AlpacAPI
-from MachineTrader.helpers.broker_orders import build_submit_order_request, compute_limit_price, parse_submit_order_side
+from MachineTrader.helpers.broker_orders import (
+    build_submit_order_request, compute_limit_price, parse_submit_order_side,
+    prepare_option_submit_order, submit_option_order_once,
+)
 from MachineTrader.helpers.confirmation_stream import record_matching_trade_update
 from MachineTrader.helpers.market_data import MarketDataError, add_feed_argument, fetch_order_reference_quote, resolve_data_feed, resolve_iex_data_credentials
 from MachineTrader.helpers.utils import convert_to_nytzone
@@ -35,7 +47,10 @@ parser = create_script_arg_parser(description="Submit an order and listen for co
 add_submit_order_arguments(parser, adjustment_name="price_adjustment")
 add_feed_argument(parser)
 args = parse_script_arguments(parser)
-data_feed = resolve_data_feed(args.feed, args.env_file) if args.price is None else None
+symbol, order_type, side_input, shares_per_trade, price_adjustment = resolve_submit_order_inputs(
+    args, adjustment_name="price_adjustment",
+)
+data_feed = resolve_data_feed(args.feed, args.env_file) if args.price is None and order_type != "option" else None
 data_credentials = resolve_iex_data_credentials(data_feed, args.env_file) if data_feed is not None else None
 
 # --------- Create the SDK clients --------
@@ -51,15 +66,15 @@ data_client = (
 
 # --------- Get the trading parameters from the command line arguments --------
 
-symbol, order_type, side_input, shares_per_trade, price_adjustment = resolve_submit_order_inputs(
-    args, adjustment_name="price_adjustment",
-)
-
 # Convert side_input to OrderSide
 side = parse_submit_order_side(side_input)
 
-price_description = f"limit price={args.price}" if args.price is not None else f"limit price_adjustment={price_adjustment}"
-print(f"Trading parameters: symbol={symbol}, order_type={order_type}, side={side}, shares_per_trade={shares_per_trade}, {price_description}\n")
+if order_type == "option":
+    price_description = f"limit price={args.price}" if args.price is not None else "market price"
+    print(f"Trading parameters: underlying={symbol}, side={side}, contracts={shares_per_trade:g}, {price_description}\n")
+else:
+    price_description = f"limit price={args.price}" if args.price is not None else f"limit price_adjustment={price_adjustment}"
+    print(f"Trading parameters: symbol={symbol}, order_type={order_type}, side={side}, shares_per_trade={shares_per_trade}, {price_description}\n")
 
 # Get the trading parameters
 # symbol = "SPY"
@@ -75,14 +90,15 @@ print(f"Trading parameters: symbol={symbol}, order_type={order_type}, side={side
 # --------- Check if there are available shares to trade for the symbol --------
 
 # Get the current position from the broker and the number of available shares to trade for the symbol
-position_broker, shares_available, shares_owned = alpaca_sdk.get_position_and_available_shares(symbol, shares_per_trade)
-shares_available, shares_to_trade = alpaca_sdk.get_shares_to_trade(symbol, shares_per_trade, side)
-
-if shares_to_trade <= 0:
-    print(f"No shares available to trade for {symbol}: available={shares_available} but requested {shares_per_trade} shares.")
-    exit(1)  # Exit if no shares are available
-
-print(f"The shares available to trade for {symbol}: available={shares_available} but requested {shares_per_trade} shares.")
+if order_type == "option":
+    shares_to_trade = shares_per_trade
+else:
+    position_broker, shares_available, shares_owned = alpaca_sdk.get_position_and_available_shares(symbol, shares_per_trade)
+    shares_available, shares_to_trade = alpaca_sdk.get_shares_to_trade(symbol, shares_per_trade, side)
+    if shares_to_trade <= 0:
+        print(f"No shares available to trade for {symbol}: available={shares_available} but requested {shares_per_trade} shares.")
+        exit(1)  # Exit if no shares are available
+    print(f"The shares available to trade for {symbol}: available={shares_available} but requested {shares_per_trade} shares.")
 
 
 
@@ -98,7 +114,15 @@ print(f"Trade blotter file: {alpaca_sdk.script_blotter_path()}\n")
 limit_price = None
 
 # Submit market order
-if order_type == "market":
+if order_type == "option":
+    contract, order_params = prepare_option_submit_order(
+        trading_client, args, symbol, shares_to_trade, side, client_order_id=f"submit_{uuid4().hex}",
+    )
+    symbol = contract.symbol
+    limit_price = args.price
+    price_text = f" at {args.price}" if args.price is not None else ""
+    print(f"Preparing {args.position_intent} {order_params.type.value} order for {shares_to_trade:g} contracts of {symbol}{price_text}")
+elif order_type == "market":
     order_params = build_submit_order_request(symbol, shares_to_trade, side, order_type)
     # print(f"Submitting a {order_type} {side} order for {shares_to_trade} shares of {symbol}")
 
@@ -134,11 +158,21 @@ elif order_type == "limit":
 order_response = None  # Initialize response variable
 order_id = None  # Initialize order_id variable
 
-order_response = alpaca_sdk.submit_order(symbol, shares_to_trade, side, order_type, limit_price)
+if order_type == "option":
+    try:
+        order_response = submit_option_order_once(
+            trading_client, order_params, record_event=alpaca_sdk.record_script_trade_event,
+        )
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
+    alpaca_sdk.orders_list[str(order_response.id)] = limit_price
+else:
+    order_response = alpaca_sdk.submit_order(symbol, shares_to_trade, side, order_type, limit_price)
 if order_response is None:
     raise SystemExit("Order submission failed; see the trade blotter.")
 order_id = str(order_response.id)
-print(f"✅ Submitted {side} order for {shares_to_trade} shares of {symbol} with the order-id: {order_id}")
+unit = "contracts" if order_type == "option" else "shares"
+print(f"✅ Submitted {side} order for {shares_to_trade} {unit} of {symbol} with the order-id: {order_id}")
 print(f"📁 Order appended to {alpaca_sdk.script_blotter_path()}")
 
 print("🔍 Checking order status after submission...")
@@ -157,7 +191,7 @@ else:
     alpaca_sdk.record_script_trade_event("confirmation", convert_to_nytzone(order_status.model_dump()))
     if order_status.status.value in ['filled', 'partially_filled']:
         print(f"✅ Order already filled! No need to wait for WebSocket events.")
-        print(f"💰 Filled {order_status.filled_qty} shares at average price {order_status.filled_avg_price}")
+        print(f"💰 Filled {order_status.filled_qty} {unit} at average price {order_status.filled_avg_price}")
         print("🎉 Trading completed successfully!")
         exit(0)
     elif order_status.status.value in ['canceled', 'expired', 'rejected']:

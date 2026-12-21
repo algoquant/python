@@ -6,14 +6,19 @@ This module centralizes submit/cancel/balance/response helpers by re-exporting
 order-management utilities used by master drivers.
 """
 
+import math
 import re
+from decimal import Decimal
 from pathlib import Path
+from typing import Callable
 
+import requests
 from alpaca.common.enums import Sort
+from alpaca.common.exceptions import APIError
 from alpaca.trading.client import TradingClient
-from alpaca.trading.enums import QueryOrderStatus
+from alpaca.trading.enums import ContractType, PositionIntent, QueryOrderStatus
 from alpaca.trading.enums import OrderSide, TimeInForce
-from alpaca.trading.requests import GetOrdersRequest, LimitOrderRequest, MarketOrderRequest
+from alpaca.trading.requests import GetOrdersRequest, LimitOrderRequest, MarketOrderRequest, OrderRequest
 from dotenv import dotenv_values
 from MachineTrader.helpers.api_parsing import enum_text, normalize_order_status
 from MachineTrader.helpers.api_responses import (
@@ -45,18 +50,94 @@ def build_submit_order_request(
     *,
     limit_price: float | None = None,
     client_order_id: str | None = None,
+    position_intent: PositionIntent | None = None,
 ) -> MarketOrderRequest | LimitOrderRequest:
+    if position_intent is not None:
+        quantity = float(qty)
+        if not math.isfinite(quantity) or quantity <= 0 or not quantity.is_integer():
+            raise ValueError("Option quantity must be a positive whole number of contracts")
+        if not position_intent.value.startswith(f"{side.value}_to_"):
+            raise ValueError("Option side must match position intent")
     if order_type == "market":
         return MarketOrderRequest(
             symbol=symbol, qty=qty, side=side, type=order_type,
-            client_order_id=client_order_id, time_in_force=TimeInForce.DAY,
+            client_order_id=client_order_id, time_in_force=TimeInForce.DAY, position_intent=position_intent,
         )
     if order_type == "limit":
         return LimitOrderRequest(
             symbol=symbol, qty=qty, side=side, type=order_type, limit_price=limit_price,
-            client_order_id=client_order_id, extended_hours=True, time_in_force=TimeInForce.DAY,
+            client_order_id=client_order_id, extended_hours=position_intent is None,
+            time_in_force=TimeInForce.DAY, position_intent=position_intent,
         )
     raise ValueError("Order type must be 'market' or 'limit'")
+
+
+def resolve_option_order_contract(trading_client, underlying, expiration, strike, option_type, option_symbol=None):
+    """Find one exact, tradable option contract; never guess between matches."""
+    from MachineTrader.helpers.option_chain import get_option_contracts
+
+    contracts = get_option_contracts(trading_client, underlying, expiration)
+    matches = [
+        contract for contract in contracts
+        if contract.underlying_symbol.upper() == underlying
+        and contract.expiration_date == expiration
+        and contract.type == ContractType(option_type)
+        and Decimal(str(contract.strike_price)) == strike
+    ]
+    if option_symbol is not None:
+        matches = [contract for contract in matches if contract.symbol == option_symbol.strip().upper()]
+    if not matches:
+        raise ValueError("No matching active option contract found")
+    if len(matches) > 1:
+        choices = ", ".join(sorted(contract.symbol for contract in matches))
+        raise ValueError(f"Multiple option contracts match; select one with --option-symbol: {choices}")
+    if not matches[0].tradable:
+        raise ValueError(f"Option contract {matches[0].symbol} is not tradable")
+    return matches[0]
+
+
+def prepare_option_submit_order(trading_client, args, underlying, quantity, side, *, client_order_id):
+    contract = resolve_option_order_contract(
+        trading_client, underlying, args.expiration, args.strike, args.option_type, args.option_symbol,
+    )
+    request = build_submit_order_request(
+        contract.symbol, quantity, side, "limit" if args.price is not None else "market",
+        limit_price=args.price, client_order_id=client_order_id,
+        position_intent=PositionIntent(args.position_intent),
+    )
+    return contract, request
+
+
+def submit_option_order_once(
+    trading_client: TradingClient, order_data: OrderRequest, *, record_event: Callable,
+):
+    """Submit once and record the result; report ambiguous failures without retrying."""
+    from MachineTrader.helpers.utils import convert_to_nytzone
+
+    try:
+        response = trading_client.submit_order(order_data=order_data)
+        if response is None or not response.id:
+            raise RuntimeError("Broker returned no order ID")
+    except (APIError, requests.RequestException, OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+        detail = (
+            f"Option order submission failed: {exc}. The order may have been accepted; "
+            f"verify client_order_id {order_data.client_order_id} before retrying"
+        )
+        try:
+            record_event("error", {
+                "symbol": order_data.symbol, "side": order_data.side,
+                "client_order_id": order_data.client_order_id, "error": detail,
+            })
+        except (OSError, ValueError, TypeError, RuntimeError) as log_error:
+            raise RuntimeError(f"{detail}; unable to write error log: {log_error}") from log_error
+        raise RuntimeError(detail) from exc
+    try:
+        record_event("submission", convert_to_nytzone(response.model_dump()))
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+        raise RuntimeError(
+            f"Option order {response.id} was submitted but could not be recorded: {exc}; verify before retrying"
+        ) from exc
+    return response
 
 
 def resolve_trading_credentials_from_env(env_file: str) -> tuple[str, str]:

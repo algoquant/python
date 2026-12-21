@@ -43,7 +43,7 @@ def fake_submit_fanout(client):
             order = client.submit_order.call_args.kwargs["order_data"]
             yield json.dumps({
                 "id": "order-1", "client_order_id": order.client_order_id,
-                "event": "fill", "status": "filled", "filled_qty": "1",
+                "symbol": order.symbol, "event": "fill", "status": "filled", "filled_qty": "1",
             })
         yield messages()
     return open_fanout
@@ -2761,6 +2761,209 @@ class OptionChainExportTests(unittest.TestCase):
                     self.assertRaisesRegex(SystemExit, "unavailable"):
                 runpy.run_path(str(script), run_name="__main__")
             self.assertEqual(len(list(Path(directory).glob("options_*.csv"))), 1)
+
+
+class OptionSubmissionTests(unittest.TestCase):
+    @staticmethod
+    def contract(symbol="SPY270115C00730000", *, option_type="call", tradable=True):
+        from alpaca.trading.enums import ContractType
+
+        return types.SimpleNamespace(
+            symbol=symbol, underlying_symbol="SPY", expiration_date=date(2027, 1, 15),
+            strike_price=730.0, type=ContractType(option_type), tradable=tradable,
+        )
+
+    def test_both_scripts_submit_option_intents_with_market_or_limit(self):
+        from alpaca.trading.enums import PositionIntent, OrderSide, OrderType, TimeInForce
+
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.env"
+            config.write_text(f"LOG_DIR={directory}\nDATA_FEED=invalid\n")
+            for name in ("submit_order.py", "submit_callback.py"):
+                for side, intent, option_type, price in (
+                    ("buy", "buy_to_open", "call", None),
+                    ("sell", "sell_to_close", "put", 1.25),
+                    ("sell", "sell_to_open", "call", None),
+                    ("buy", "buy_to_close", "put", 1.25),
+                ):
+                    with self.subTest(script=name, intent=intent):
+                        contract_symbol = f"SPY270115{'C' if option_type == 'call' else 'P'}00730000"
+                        sdk, client = Mock(), Mock()
+                        use_real_script_blotter(sdk)
+                        sdk.orders_list = {}
+                        sdk.create_trade_clients.return_value = (client, Mock())
+                        client.get_option_contracts.return_value = types.SimpleNamespace(
+                            option_contracts=[self.contract(contract_symbol, option_type=option_type)],
+                            next_page_token=None,
+                        )
+                        client.submit_order.return_value = Mock(
+                            id="order-1", model_dump=Mock(return_value={"id": "order-1", "symbol": contract_symbol}),
+                        )
+                        client.get_order_by_id.return_value = Mock(
+                            status=types.SimpleNamespace(value="new"),
+                            model_dump=Mock(return_value={"id": "order-1", "symbol": contract_symbol, "status": "new"}),
+                        )
+                        argv = [
+                            str(scripts / name), "SPY", "--order-type", "option", "--side", side,
+                            "--shares", "2", "--option-type", option_type, "--strike", "730.00",
+                            "--expiration", "2027-01-15", "--position-intent", intent,
+                            "--config_file", str(config),
+                        ]
+                        if price is not None:
+                            argv.extend(["--price", str(price)])
+                        with patch("sys.argv", argv), \
+                                patch("MachineTrader.helpers.alpacasdk.AlpacAPI", return_value=sdk), \
+                                patch("MachineTrader.helpers.confirmation_stream.open_ready_confirmation_fanout",
+                                      fake_submit_fanout(client)), \
+                                patch("builtins.input", side_effect=AssertionError("unexpected prompt")), \
+                                patch("time.sleep"), patch("builtins.print"):
+                            namespace = runpy.run_path(
+                                str(scripts / name), run_name="__main__" if name == "submit_order.py" else None,
+                            )
+                        if name == "submit_callback.py":
+                            event = Mock(order=types.SimpleNamespace(id="order-1"))
+                            event.model_dump.return_value = {
+                                "event": "fill", "order": {"id": "order-1", "symbol": contract_symbol},
+                            }
+                            asyncio.run(namespace["handle_trade_update"](event))
+                        with next(Path(directory).glob("blotter_*.csv")).open(newline="") as stream:
+                            blotter = list(csv.DictReader(stream))
+                        self.assertEqual(blotter[-1]["event"], "confirmation")
+                        self.assertEqual(blotter[-1]["broker_event"], "fill")
+                        self.assertEqual(blotter[-1]["symbol"], contract_symbol)
+                        request = client.submit_order.call_args.kwargs["order_data"]
+                        self.assertEqual(request.symbol, contract_symbol)
+                        self.assertEqual(request.qty, 2)
+                        self.assertEqual(request.side, OrderSide(side))
+                        self.assertEqual(request.position_intent, PositionIntent(intent))
+                        self.assertEqual(request.time_in_force, TimeInForce.DAY)
+                        self.assertTrue(request.client_order_id)
+                        self.assertEqual(request.type, OrderType.LIMIT if price is not None else OrderType.MARKET)
+                        if price is not None:
+                            self.assertEqual(request.limit_price, price)
+                            self.assertFalse(request.extended_hours)
+                        else:
+                            self.assertIsNone(request.extended_hours)
+                        sdk.create_data_client.assert_not_called()
+                        sdk.get_shares_to_trade.assert_not_called()
+                        sdk.get_position_and_available_shares.assert_not_called()
+                        sdk.submit_order.assert_not_called()
+                        client.submit_order.assert_called_once()
+                        if name == "submit_order.py":
+                            client.get_order_by_id.assert_not_called()
+
+    def test_invalid_option_arguments_fail_before_clients(self):
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        common = [
+            "SPY", "--order-type", "option", "--side", "buy", "--shares", "1",
+            "--option-type", "call", "--strike", "730", "--expiration", "2027-01-15",
+            "--position-intent", "buy_to_open",
+        ]
+        changes = (
+            (["--shares", "0.5"], "whole number"),
+            (["--shares", "nan"], "whole number"),
+            (["--position-intent", "sell_to_open"], "must match"),
+            (["--delta", "0.5"], "not used"),
+        )
+        for name in ("submit_order.py", "submit_callback.py"):
+            for extra, message in changes:
+                with self.subTest(script=name, extra=extra), \
+                        patch("sys.argv", [str(scripts / name), *common, *extra]), \
+                        patch("MachineTrader.helpers.alpacasdk.AlpacAPI") as sdk, \
+                        self.assertRaisesRegex(ValueError, message):
+                    runpy.run_path(str(scripts / name), run_name="__main__")
+                sdk.assert_not_called()
+            without_qty = common.copy()
+            without_qty.remove("--shares")
+            without_qty.remove("1")
+            with patch("sys.argv", [str(scripts / name), *without_qty]), \
+                    patch("MachineTrader.helpers.alpacasdk.AlpacAPI") as sdk, \
+                    self.assertRaisesRegex(ValueError, "explicit positive whole"):
+                runpy.run_path(str(scripts / name), run_name="__main__")
+            sdk.assert_not_called()
+            without_intent = common[:-2]
+            with patch("sys.argv", [str(scripts / name), *without_intent]), \
+                    patch("MachineTrader.helpers.alpacasdk.AlpacAPI") as sdk, \
+                    self.assertRaisesRegex(ValueError, "require --option-type"):
+                runpy.run_path(str(scripts / name), run_name="__main__")
+            sdk.assert_not_called()
+            for flag, value in (("--strike", "nan"), ("--expiration", "20270115")):
+                with patch("sys.argv", [str(scripts / name), *common, flag, value]), \
+                        patch("sys.stderr"), patch("MachineTrader.helpers.alpacasdk.AlpacAPI") as sdk, \
+                        self.assertRaises(SystemExit):
+                    runpy.run_path(str(scripts / name), run_name="__main__")
+                sdk.assert_not_called()
+
+    def test_positional_option_type_and_option_arguments_on_stock(self):
+        from MachineTrader.helpers.parse_args import add_submit_order_arguments, resolve_submit_order_inputs
+
+        parser = argparse.ArgumentParser()
+        add_submit_order_arguments(parser, adjustment_name="delta")
+        args = parser.parse_args([
+            "SPY", "option", "buy", "1", "--option-type", "put", "--strike", "730",
+            "--expiration", "2027-01-15", "--position-intent", "buy_to_open", "--price", "1.5",
+        ])
+        self.assertEqual(resolve_submit_order_inputs(args, adjustment_name="delta")[:4],
+                         ("SPY", "option", "buy", 1))
+        args = parser.parse_args(["SPY", "--price", "1.5", "--strike", "730"])
+        with self.assertRaisesRegex(ValueError, "require --order-type option"):
+            resolve_submit_order_inputs(args, adjustment_name="delta")
+
+    def test_ambiguous_contract_never_submits(self):
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        for name in ("submit_order.py", "submit_callback.py"):
+            client, sdk = Mock(), Mock()
+            sdk.create_trade_clients.return_value = (client, Mock())
+            client.get_option_contracts.return_value = types.SimpleNamespace(
+                option_contracts=[self.contract(), self.contract("SPY1270115C00730000")],
+                next_page_token=None,
+            )
+            argv = [
+                str(scripts / name), "SPY", "--order-type", "option", "--side", "sell",
+                "--shares", "1", "--option-type", "call", "--strike", "730",
+                "--expiration", "2027-01-15", "--position-intent", "sell_to_open",
+            ]
+            with patch("sys.argv", argv), \
+                    patch("MachineTrader.helpers.alpacasdk.AlpacAPI", return_value=sdk), \
+                    patch("builtins.print"), self.assertRaisesRegex(ValueError, "--option-symbol"):
+                runpy.run_path(str(scripts / name), run_name="__main__")
+            client.submit_order.assert_not_called()
+
+    def test_contract_matching_requires_exact_unambiguous_tradable_contract(self):
+        from decimal import Decimal
+        from MachineTrader.helpers.broker_orders import resolve_option_order_contract
+
+        client = Mock()
+        standard = self.contract()
+        adjusted = self.contract("SPY1270115C00730000")
+        client.get_option_contracts.return_value = types.SimpleNamespace(
+            option_contracts=[standard, adjusted], next_page_token=None,
+        )
+        params = (client, "SPY", date(2027, 1, 15), Decimal("730.00"), "call")
+        with self.assertRaisesRegex(ValueError, "--option-symbol"):
+            resolve_option_order_contract(*params)
+        self.assertIs(resolve_option_order_contract(*params, option_symbol=adjusted.symbol), adjusted)
+        with self.assertRaisesRegex(ValueError, "No matching"):
+            resolve_option_order_contract(*params, option_symbol="OTHER")
+        adjusted.tradable = False
+        with self.assertRaisesRegex(ValueError, "not tradable"):
+            resolve_option_order_contract(*params, option_symbol=adjusted.symbol)
+
+    def test_callback_option_failure_is_recorded_and_not_retried(self):
+        from alpaca.trading.enums import OrderSide, PositionIntent
+        from MachineTrader.helpers.broker_orders import build_submit_order_request, submit_option_order_once
+
+        request = build_submit_order_request(
+            "SPY270115C00730000", 1, OrderSide.SELL, "market",
+            position_intent=PositionIntent.SELL_TO_OPEN, client_order_id="test-id",
+        )
+        client, record = Mock(), Mock()
+        client.submit_order.side_effect = RuntimeError("connection lost")
+        with self.assertRaisesRegex(RuntimeError, "verify client_order_id test-id"):
+            submit_option_order_once(client, request, record_event=record)
+        client.submit_order.assert_called_once()
+        self.assertEqual(record.call_args.args[0], "error")
 
 
 if __name__ == "__main__":

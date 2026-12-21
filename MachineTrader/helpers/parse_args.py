@@ -4,7 +4,8 @@ import argparse
 import csv
 import math
 import os
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from dotenv import dotenv_values
@@ -70,23 +71,72 @@ def _submit_limit_price(value: str) -> float:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _option_strike(value: str) -> Decimal:
+    try:
+        strike = Decimal(value)
+    except InvalidOperation as exc:
+        raise argparse.ArgumentTypeError("Strike must be a positive finite number") from exc
+    if not strike.is_finite() or strike <= 0:
+        raise argparse.ArgumentTypeError("Strike must be a positive finite number")
+    return strike
+
+
+def _option_expiration(value: str) -> date:
+    try:
+        expiration = date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Expiration must be a date in YYYY-MM-DD format") from exc
+    if expiration.isoformat() != value:
+        raise argparse.ArgumentTypeError("Expiration must be a date in YYYY-MM-DD format")
+    return expiration
+
+
 def add_submit_order_arguments(parser: argparse.ArgumentParser, *, adjustment_name: str) -> None:
     parser.add_argument("symbol", nargs="?", help="Ticker symbol, e.g. SPY")
-    parser.add_argument("order_type", nargs="?", help="Order type: market or limit")
+    parser.add_argument("order_type", nargs="?", help="Order type: market, limit, or option")
     parser.add_argument("side", nargs="?", help="Order side: buy or sell")
     parser.add_argument("shares", nargs="?", type=float, help="Quantity to trade")
     parser.add_argument(adjustment_name, nargs="?", type=float, help="Limit price adjustment")
-    parser.add_argument("--order-type", dest="order_type_option", choices=("market", "limit"))
+    parser.add_argument("--order-type", dest="order_type_option", choices=("market", "limit", "option"))
     parser.add_argument("--side", dest="side_option", choices=("buy", "sell"))
-    parser.add_argument("--shares", dest="shares_option", type=float)
+    parser.add_argument("--shares", dest="shares_option", type=float, help="Shares, or whole option contracts")
     parser.add_argument("--delta", dest=f"{adjustment_name}_option", type=float)
-    parser.add_argument("--price", type=_submit_limit_price, help="Explicit limit price; implies a limit order")
+    parser.add_argument(
+        "--price", type=_submit_limit_price,
+        help="Explicit limit price; options use a market order when omitted",
+    )
+    parser.add_argument("--option-type", choices=("call", "put"), help="Option contract type")
+    parser.add_argument("--strike", type=_option_strike, help="Option strike price")
+    parser.add_argument("--expiration", type=_option_expiration, help="Option expiration in YYYY-MM-DD format")
+    parser.add_argument(
+        "--position-intent", choices=("buy_to_open", "buy_to_close", "sell_to_open", "sell_to_close"),
+        help="Required option position intent",
+    )
+    parser.add_argument("--option-symbol", help="Exact contract symbol when multiple contracts match")
     add_config_file_argument(parser)
 
 
 def resolve_submit_order_inputs(
     args: argparse.Namespace, *, adjustment_name: str,
 ) -> tuple[str, str, str, float, float | None]:
+    option_fields = (args.option_type, args.strike, args.expiration, args.position_intent, args.option_symbol)
+    if str(args.order_type_option or args.order_type or "").strip().lower() == "option":
+        symbol = str(args.symbol or "").strip().upper()
+        if not symbol:
+            raise ValueError("An underlying symbol is required for an option order")
+        if any(value is None for value in option_fields[:4]):
+            raise ValueError("Option orders require --option-type, --strike, --expiration, and --position-intent")
+        side = str(args.side_option or args.side or "").strip().lower()
+        if side not in ("buy", "sell") or not args.position_intent.startswith(f"{side}_to_"):
+            raise ValueError("Option --side must match --position-intent")
+        quantity = args.shares_option if args.shares_option is not None else args.shares
+        if quantity is None or not math.isfinite(quantity) or quantity <= 0 or not quantity.is_integer():
+            raise ValueError("Option --shares must be an explicit positive whole number of contracts")
+        if getattr(args, f"{adjustment_name}_option") is not None or getattr(args, adjustment_name) is not None:
+            raise ValueError("--delta is not used for option orders; use --price for a limit order")
+        return symbol, "option", side, quantity, None
+    if any(value is not None for value in option_fields):
+        raise ValueError("Option arguments require --order-type option")
     symbol = resolve_script_symbol(args.symbol, args.env_file, cli_symbol_file=args.symbol_file_name)
     if not symbol:
         symbol = input("Enter symbol: ").strip().upper()

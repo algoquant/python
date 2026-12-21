@@ -496,8 +496,9 @@ async def submit_order_with_confirmations(
                     ) from exc
 
                 order_id = response.id
+                unit = "contracts" if order_data.position_intent is not None else "shares"
                 print(
-                    f"Submitted {order_data.side} order for {order_data.qty} shares of "
+                    f"Submitted {order_data.side} order for {order_data.qty} {unit} of "
                     f"{order_data.symbol} with the order-id: {order_id}"
                 )
                 path = record_event("submission", convert_to_nytzone(response.model_dump()))

@@ -427,9 +427,54 @@ python3 scripts/submit_order.py SPY --side buy --shares 1 --price 730.5 --config
 python3 scripts/submit_callback.py SPY --side buy --shares 1 --price 730.5 --config_file /path/to/config.env
 ```
 
-`--price` must be positive and finite. It implies a limit order, takes
-precedence over `--order-type` and `--delta`, and does not request a quote.
-Without it, the existing quote-and-delta pricing applies.
+For stocks, `--price` must be positive and finite. It implies a limit order,
+takes precedence over `--order-type` and `--delta`, and does not request a
+quote. Without it, the existing quote-and-delta pricing applies.
+
+Both scripts also support single-leg option orders:
+
+```bash
+# Buy to open one call with a limit price.
+python3 scripts/submit_order.py SPY --order-type option --side buy --shares 1 \
+  --option-type call --strike 730 --expiration 2027-01-15 \
+  --position-intent buy_to_open --price 2.50 --config_file /path/to/config.env
+
+# Sell to close one call with a limit price.
+python3 scripts/submit_callback.py SPY --order-type option --side sell --shares 1 \
+  --option-type call --strike 730 --expiration 2027-01-15 \
+  --position-intent sell_to_close --price 2.75 --config_file /path/to/config.env
+```
+
+Replace the example contract with one available in the account. The symbol is
+the underlying, `--option-type` is `call` or `put`, and `--expiration` uses
+`YYYY-MM-DD`. `--shares` is an explicit positive whole number of contracts,
+not underlying shares. `--position-intent` is required and must match
+`--side`: `buy_to_open`, `buy_to_close`, `sell_to_open`, or `sell_to_close`.
+The scripts resolve an active, tradable contract through Alpaca. If multiple
+contracts match, select one explicitly with `--option-symbol CONTRACT_SYMBOL`.
+
+`--position-intent` specifies whether the order opens or closes an option
+position:
+
+| Position intent | Required side | Effect |
+| --- | --- | --- |
+| `buy_to_open` | `buy` | Open or increase a long option position. |
+| `sell_to_close` | `sell` | Reduce or close a long option position. |
+| `sell_to_open` | `sell` | Open or increase a short option position. |
+| `buy_to_close` | `buy` | Reduce or close a short option position. |
+
+These values apply to both calls and puts; `--option-type` selects which
+contract to trade. For example, buy a call with `buy_to_open`, then sell that
+call with `sell_to_close` to close it. Alpaca checks whether the requested
+intent is permitted for the account and position.
+
+For options, `--price` is the limit premium per underlying share; the contract
+multiplier determines the total premium. Omitting `--price` submits a market
+order, which does not constrain the execution price. Neither path requests
+market quotes, and `--delta` is not accepted. The scripts do not cap option
+quantities to existing positions; Alpaca validates the position intent,
+permissions, buying power, and collateral. Selling to open can create
+assignment obligations.
 
 `scripts/submit_order.py` connects to `TRADE_PROXY_URL` before submitting,
 starting the shared confirmation owner when the address is not listening. It

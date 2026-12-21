@@ -2,15 +2,21 @@
 
 This submits an actual order to the configured account; verify the account
 before running. For limit orders, delta is subtracted from the ask for buys
-or added to the bid for sells. Missing arguments may trigger prompts.
+or added to the bid for sells. --price supplies an explicit limit price,
+implying a limit order and bypassing the quote and delta. Missing arguments may trigger prompts.
 Symbols and quantities can also come from the symbol CSV or config.
 --feed overrides DATA_FEED; the default is IEX. Submits and confirmations
 are recorded in the daily blotter under the resolved log directory.
 
 Examples::
 
-    python3 submit_order.py SPY limit buy 1 0.5 --config_file /path/to/config.env
-    python3 submit_order.py SPY --order-type market --side sell --shares 1 --delta 0 --config_file /path/to/config.env
+Sell market order:
+    python3 submit_order.py SPY --order-type market --side sell --shares 1 --config_file /path/to/config.env
+Sell limit order with price spread:
+    python3 submit_order.py SPY limit sell 1 0.5 --config_file /path/to/config.env
+Buy limit order with limit price:
+    python3 submit_order.py SPY --side buy --shares 1 --price 730.5 --config_file /path/to/config.env
+
 """
 
 import asyncio
@@ -19,23 +25,19 @@ import sys
 from datetime import datetime
 from uuid import uuid4
 
-from alpaca.data.requests import StockLatestQuoteRequest
-from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest
-from alpaca.trading.enums import OrderSide, TimeInForce
-
 from MachineTrader.helpers.parse_args import (
-    add_config_file_argument,
+    add_submit_order_arguments,
     create_script_arg_parser,
     resolve_log_dir,
-    resolve_script_quantities,
-    resolve_script_symbol,
+    resolve_submit_order_inputs,
 )
 from MachineTrader.helpers.alpacasdk import AlpacAPI
+from MachineTrader.helpers.broker_orders import build_submit_order_request, compute_limit_price, parse_submit_order_side
 from MachineTrader.helpers.confirmation_stream import submit_order_with_confirmations
 from MachineTrader.helpers.file_handlers import NY_TZ
 from MachineTrader import GetArgs
 from MachineTrader.helpers.market_data import (
-    MarketDataError, add_feed_argument, market_data_errors, require_positive_price,
+    MarketDataError, add_feed_argument, fetch_order_reference_quote,
     resolve_data_feed, resolve_iex_data_credentials,
 )
 
@@ -53,16 +55,7 @@ def parse_arguments():
     parser = create_script_arg_parser(
         description="Submit one trade order and fetch order confirmation.",
     )
-    parser.add_argument("symbol", nargs="?", help="Ticker symbol, e.g. SPY")
-    parser.add_argument("order_type", nargs="?", help="Order type: market or limit")
-    parser.add_argument("side", nargs="?", help="Order side: buy or sell")
-    parser.add_argument("shares", nargs="?", type=float, help="Quantity to trade")
-    parser.add_argument("delta", nargs="?", type=float, help="Limit price adjustment")
-    parser.add_argument("--order-type", dest="order_type_option", choices=("market", "limit"))
-    parser.add_argument("--side", dest="side_option", choices=("buy", "sell"))
-    parser.add_argument("--shares", dest="shares_option", type=float)
-    parser.add_argument("--delta", dest="delta_option", type=float)
-    add_config_file_argument(parser)
+    add_submit_order_arguments(parser, adjustment_name="delta")
     add_feed_argument(parser)
     return args_handler.parse_custom(parser)
 
@@ -70,47 +63,22 @@ def parse_arguments():
 # Get the environment file argument first (needed before creating clients)
 temp_args = parse_arguments()
 env_file = temp_args.env_file
-data_feed = resolve_data_feed(temp_args.feed, env_file)
-data_credentials = resolve_iex_data_credentials(data_feed, env_file)
+data_feed = resolve_data_feed(temp_args.feed, env_file) if temp_args.price is None else None
+data_credentials = resolve_iex_data_credentials(data_feed, env_file) if data_feed is not None else None
 
 args = temp_args
-symbol = resolve_script_symbol(args.symbol, env_file, cli_symbol_file=args.symbol_file_name)
-if not symbol:
-    symbol = input("Enter symbol: ").strip().upper()
-order_type = (args.order_type_option or args.order_type or input("Enter order type (market/limit): ")).strip().lower()
-side_input = (args.side_option or args.side or input("Enter side (buy/sell): ")).strip().lower()
-cli_shares = args.shares_option if args.shares_option is not None else args.shares
-quantities = resolve_script_quantities(
-    [symbol], env_file,
-    cli_quantities={symbol: cli_shares} if cli_shares is not None else None,
-    cli_symbol_file=args.symbol_file_name,
-)
-if symbol in quantities:
-    shares_per_trade = quantities[symbol]
-else:
-    shares_input = input("Enter number of shares to trade (default 1): ").strip()
-    shares_per_trade = float(shares_input) if shares_input else 1
-cli_delta = args.delta_option if args.delta_option is not None else args.delta
-if cli_delta is None:
-    delta_input = input("Enter price adjustment (default 0.5): ").strip()
-    delta = float(delta_input) if delta_input else 0.5
-else:
-    delta = cli_delta
-if shares_per_trade <= 0:
-    raise ValueError(f"Order quantity for {symbol} must be positive.")
+symbol, order_type, side_input, shares_per_trade, delta = resolve_submit_order_inputs(args, adjustment_name="delta")
 
 # Create AlpacaSDK instance and initialize clients
 alpaca_sdk = AlpacAPI()
 trading_client, confirm_stream = alpaca_sdk.create_trade_clients(env_file=env_file)
-data_client = alpaca_sdk.create_data_client(env_file=env_file, credentials=data_credentials)
+data_client = (
+    alpaca_sdk.create_data_client(env_file=env_file, credentials=data_credentials)
+    if data_feed is not None else None
+)
 
 # Convert side_input to OrderSide
-if side_input == "buy":
-    side = OrderSide.BUY
-elif side_input == "sell":
-    side = OrderSide.SELL
-else:
-    raise ValueError("Side must be 'buy' or 'sell'")
+side = parse_submit_order_side(side_input)
 
 
 shares_available, shares_to_trade = alpaca_sdk.get_shares_to_trade(symbol, shares_per_trade, side)
@@ -139,59 +107,37 @@ alpaca_sdk.configure_script_blotter(env_file, log_dir=dir_name)
 
 # --------- Define the order parameters --------
 
-# For limit orders, derive price from latest bid/ask adjusted by delta.
+# For limit orders, use the explicit price or derive it from a quote and delta.
 
 client_order_id = f"submit_{uuid4().hex}"
 
 # Define the order parameters based on the order type
 if order_type == "market":
     # Submit market order
-    order_params = MarketOrderRequest(
-        symbol = symbol,
-        qty = shares_to_trade,
-        side = side,
-        type = order_type,
-        client_order_id = client_order_id,
-        time_in_force = TimeInForce.DAY
-    ) # end order_params
+    order_params = build_submit_order_request(
+        symbol, shares_to_trade, side, order_type, client_order_id=client_order_id,
+    )
     print(f"Preparing a {order_type} {side} order for {shares_to_trade} shares of {symbol}")
 elif order_type == "limit":
-    # Get the limit order price based on the latest bid/ask prices
-    # Create the request parameters for live stock prices - SIP for comprehensive data, or IEX for free data.
-    quote_params = StockLatestQuoteRequest(symbol_or_symbols=symbol, feed=data_feed)
-    # Get the latest bid/ask price quotes - as a dictionary
-    try:
-        with market_data_errors(f"latest quote for {symbol}"):
-            latest_quotes = data_client.get_stock_latest_quote(quote_params)
-            price_quotes = latest_quotes[symbol]
-            if side == OrderSide.BUY:
-                reference_price = require_positive_price(price_quotes.ask_price, f"ask price for {symbol}")
-            else:
-                reference_price = require_positive_price(price_quotes.bid_price, f"bid price for {symbol}")
-    except MarketDataError as exc:
-        alpaca_sdk.record_script_trade_event(
-            "error", {"timestamp": datetime.now(NY_TZ).isoformat(), "symbol": symbol, "side": side,
-                      "id": None, "client_order_id": None, "error": str(exc)},
-        )
-        raise SystemExit(str(exc)) from exc
-    print(f"Latest quotes for {symbol}: Ask = {getattr(price_quotes, 'ask_price', None)}, Bid = {getattr(price_quotes, 'bid_price', None)}")
-    if side == OrderSide.BUY:
-        # Submit a limit order to buy at the current ask price minus a small adjustment
-        limit_price = round(reference_price - delta, 2)
-    elif side == OrderSide.SELL:
-        # Submit a limit order to sell at the current bid price plus a small adjustment
-        limit_price = round(reference_price + delta, 2)
+    if args.price is not None:
+        limit_price = args.price
+    else:
+        if data_client is None or data_feed is None or delta is None:
+            raise RuntimeError("Market data and price adjustment are required without an explicit limit price")
+        try:
+            price_quotes, reference_price = fetch_order_reference_quote(data_client, symbol, data_feed, side)
+        except MarketDataError as exc:
+            alpaca_sdk.record_script_trade_event(
+                "error", {"timestamp": datetime.now(NY_TZ).isoformat(), "symbol": symbol, "side": side,
+                          "id": None, "client_order_id": None, "error": str(exc)},
+            )
+            raise SystemExit(str(exc)) from exc
+        print(f"Latest quotes for {symbol}: Ask = {getattr(price_quotes, 'ask_price', None)}, Bid = {getattr(price_quotes, 'bid_price', None)}")
+        limit_price = compute_limit_price(side, reference_price, volatility=1.0, limit_spread=delta)
     # Define the limit order parameters
-    order_params = LimitOrderRequest(
-        symbol = symbol,
-        qty = shares_to_trade,
-        side = side,
-        type = order_type,
-        client_order_id = client_order_id,
-        limit_price = limit_price,
-        extended_hours = True,
-        time_in_force = TimeInForce.DAY
-    ) # end order_params
+    order_params = build_submit_order_request(
+        symbol, shares_to_trade, side, order_type, limit_price=limit_price, client_order_id=client_order_id,
+    )
     print(f"Preparing a {order_type} {side} order for {shares_to_trade} shares of {symbol} at {limit_price}")
 else:
     raise ValueError("Order type must be 'market' or 'limit'")

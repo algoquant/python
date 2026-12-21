@@ -11,7 +11,7 @@ import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from zoneinfo import ZoneInfo
@@ -267,6 +267,120 @@ class SubmitConfirmationStreamTests(unittest.TestCase):
 
 
 class MarketDataFeedTests(unittest.TestCase):
+    def test_submit_scripts_use_explicit_price_without_quote_or_prompts(self):
+        from alpaca.trading.enums import OrderSide, OrderType
+
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.env"
+            config.write_text(f"LOG_DIR={directory}\nDATA_FEED=invalid\n")
+            for name in ("submit_order.py", "submit_callback.py"):
+                for side, price, extra in (
+                    ("buy", 730.5, []),
+                    ("sell", 730.5375, ["--order-type", "market", "--delta", "20"]),
+                ):
+                    with self.subTest(script=name, side=side):
+                        sdk, client = Mock(), Mock()
+                        sdk.create_trade_clients.return_value = (client, Mock())
+                        sdk.get_position_and_available_shares.return_value = (None, 1, 0)
+                        sdk.get_shares_to_trade.return_value = (1, 1)
+                        client.submit_order.return_value = Mock(
+                            id="order-1", model_dump=Mock(return_value={"id": "order-1", "symbol": "SPY"}),
+                        )
+                        sdk.submit_order.return_value = Mock(id="order-1")
+                        client.get_order_by_id.return_value.status.value = "new"
+                        argv = [str(scripts / name), "SPY", "--side", side, "--shares", "1",
+                                "--price", str(price), "--config_file", str(config), *extra]
+                        with patch("sys.argv", argv), \
+                                patch("MachineTrader.helpers.alpacasdk.AlpacAPI", return_value=sdk), \
+                                patch("MachineTrader.helpers.confirmation_stream.open_ready_confirmation_fanout",
+                                      fake_submit_fanout(client)), \
+                                patch("builtins.input", side_effect=AssertionError("unexpected prompt")), \
+                                patch("time.sleep"), patch("builtins.print"):
+                            runpy.run_path(
+                                str(scripts / name), run_name="__main__" if name == "submit_order.py" else None,
+                            )
+                        sdk.create_data_client.assert_not_called()
+                        if name == "submit_order.py":
+                            order = client.submit_order.call_args.kwargs["order_data"]
+                            self.assertEqual(order.type, OrderType.LIMIT)
+                            self.assertEqual(order.side, OrderSide(side))
+                            self.assertEqual(float(order.limit_price), price)
+                            client.get_order_by_id.assert_not_called()
+                        else:
+                            sdk.submit_order.assert_called_once_with("SPY", 1, OrderSide(side), "limit", price)
+
+    def test_submit_scripts_reject_invalid_explicit_price_before_clients(self):
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        for name in ("submit_order.py", "submit_callback.py"):
+            for price in ("0", "-1", "nan", "inf", "invalid"):
+                with self.subTest(script=name, price=price):
+                    argv = [str(scripts / name), "SPY", "--side", "buy", "--shares", "1", "--price", price]
+                    with patch("sys.argv", argv), patch("sys.stderr"), \
+                            patch("MachineTrader.helpers.alpacasdk.AlpacAPI") as sdk, \
+                            self.assertRaises(SystemExit):
+                        runpy.run_path(str(scripts / name), run_name="__main__")
+                    sdk.assert_not_called()
+
+    def test_submit_callback_passes_explicit_price_to_broker_request(self):
+        from alpaca.trading.enums import OrderSide, OrderType
+        from MachineTrader.helpers.alpacasdk import AlpacAPI
+
+        script = Path(__file__).resolve().parents[1] / "scripts" / "submit_callback.py"
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.env"
+            config.write_text(f"LOG_DIR={directory}\n")
+            sdk = AlpacAPI(enable_rate_limiting=False)
+            client = Mock()
+            sdk.trading_client = client
+            sdk.create_trade_clients = Mock(return_value=(client, Mock()))
+            sdk.create_data_client = Mock()
+            sdk.get_position_and_available_shares = Mock(return_value=(None, 1, 0))
+            sdk.get_shares_to_trade = Mock(return_value=(1, 1))
+            response = Mock(id="order-1", symbol="SPY", type="limit", side=OrderSide.BUY, qty="1")
+            response.model_dump.return_value = {"id": "order-1", "symbol": "SPY", "limit_price": "730.5"}
+            client.submit_order.return_value = response
+            client.get_order_by_id.return_value.status.value = "new"
+            client.get_order_by_id.return_value.model_dump.return_value = {"id": "order-1", "status": "new"}
+            argv = [str(script), "SPY", "--side", "buy", "--shares", "1",
+                    "--price", "730.5", "--config_file", str(config)]
+            with patch("sys.argv", argv), \
+                    patch("MachineTrader.helpers.alpacasdk.AlpacAPI", return_value=sdk), \
+                    patch.object(sdk, "_is_market_open_now", return_value=False), \
+                    patch("builtins.input", side_effect=AssertionError("unexpected prompt")), patch("time.sleep"):
+                runpy.run_path(str(script))
+            order = client.submit_order.call_args.kwargs["order_data"]
+            self.assertEqual(order.type, OrderType.LIMIT)
+            self.assertEqual(float(order.limit_price), 730.5)
+            sdk.create_data_client.assert_not_called()
+            with Path(sdk.script_blotter_path()).open(newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(rows[0]["limit_price"], "730.5")
+
+    def test_submit_argument_options_override_positionals(self):
+        from MachineTrader.helpers.parse_args import add_submit_order_arguments, resolve_submit_order_inputs
+
+        for adjustment_name in ("delta", "price_adjustment"):
+            with self.subTest(adjustment_name=adjustment_name):
+                parser = argparse.ArgumentParser()
+                add_submit_order_arguments(parser, adjustment_name=adjustment_name)
+                args = parser.parse_args([
+                    "SPY", "market", "buy", "2", "0.1", "--order-type", "limit",
+                    "--side", "sell", "--shares", "4", "--delta", "0.5",
+                ])
+                self.assertEqual(
+                    resolve_submit_order_inputs(args, adjustment_name=adjustment_name),
+                    ("SPY", "limit", "sell", 4, 0.5),
+                )
+
+    def test_order_quote_rejects_invalid_side_without_requesting_data(self):
+        from MachineTrader.helpers.market_data import fetch_order_reference_quote
+
+        client = Mock()
+        with self.assertRaisesRegex(ValueError, "Side must be"):
+            fetch_order_reference_quote(client, "SPY", DataFeed.IEX, "invalid")
+        client.get_stock_latest_quote.assert_not_called()
+
     def test_shared_script_argument_parsers(self):
         parser = argparse.ArgumentParser()
         parser.add_argument("--config_file")
@@ -694,6 +808,38 @@ class MarketDataFeedTests(unittest.TestCase):
                         credentials=("file-key", "file-secret") if expected == DataFeed.IEX else None,
                     )
 
+    def test_submit_callback_preserves_limit_quote_validation(self):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "submit_callback.py"
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.env"
+            config.write_text(f"LOG_DIR={directory}\nDATA_FEED=sip\n")
+            for side, quote, expected in (
+                ("buy", types.SimpleNamespace(ask_price=100, bid_price=99), 99.5),
+                ("sell", types.SimpleNamespace(ask_price=100, bid_price=99), 99.5),
+                ("sell", types.SimpleNamespace(ask_price=0, bid_price=99), None),
+            ):
+                with self.subTest(side=side, quote=quote):
+                    sdk, client = Mock(), Mock()
+                    sdk.create_trade_clients.return_value = (client, Mock())
+                    sdk.get_position_and_available_shares.return_value = (None, 1, 0)
+                    sdk.get_shares_to_trade.return_value = (1, 1)
+                    sdk.create_data_client.return_value.get_stock_latest_quote.return_value = {"SPY": quote}
+                    sdk.submit_order.return_value = Mock(id="order-1")
+                    client.get_order_by_id.return_value.status.value = "new"
+                    argv = [str(script), "SPY", "limit", side, "1", "0.5", "--config_file", str(config)]
+                    with patch("sys.argv", argv), \
+                            patch("MachineTrader.helpers.alpacasdk.AlpacAPI", return_value=sdk), \
+                            patch("time.sleep"), patch("builtins.print"):
+                        if expected is None:
+                            with self.assertRaisesRegex(SystemExit, "Invalid ask price"):
+                                runpy.run_path(str(script))
+                            sdk.submit_order.assert_not_called()
+                        else:
+                            runpy.run_path(str(script))
+                            self.assertEqual(sdk.submit_order.call_args.args[-1], expected)
+                            request = sdk.create_data_client.return_value.get_stock_latest_quote.call_args.args[0]
+                            self.assertEqual(request.feed, DataFeed.SIP)
+
     def test_streaming_uses_cli_feed_and_selected_env_file(self):
         scripts = Path(__file__).resolve().parents[1] / "scripts"
         with tempfile.TemporaryDirectory() as directory:
@@ -839,22 +985,25 @@ class MarketDataFeedTests(unittest.TestCase):
                     client.get_stock_latest_quote.return_value = {
                         "SPY": Mock(ask_price=0, bid_price=-1),
                         "QQQ": Mock(ask_price=None, bid_price=100),
+                        "IWM": Mock(ask_price=729.1, bid_price=729.03),
                     }
                     client.get_stock_latest_trade.return_value = {
                         "SPY": Mock(price=0, size=1),
                         "QQQ": Mock(price=None, size=2),
+                        "IWM": Mock(price=729.05, size=3),
                     }
                     client.get_stock_latest_bar.return_value = {
                         symbol: Mock(model_dump=Mock(return_value={"close": 0}))
-                        for symbol in ("SPY", "QQQ")
+                        for symbol in ("SPY", "QQQ", "IWM")
                     }
-                    with patch("sys.argv", [str(script), "SPY", "QQQ", "--type", price_type, "--config_file", str(config)]), \
+                    with patch("sys.argv", [str(script), "SPY", "QQQ", "IWM", "--type", price_type, "--config_file", str(config)]), \
                             patch("MachineTrader.helpers.alpacasdk.AlpacAPI", return_value=sdk), \
                             patch("builtins.print") as output:
                         runpy.run_path(str(script), run_name="__main__")
                     lines = [str(call.args[0]) for call in output.call_args_list if call.args]
                     expected = (
-                        ["SPY: Ask = 0, Bid = -1", "QQQ: Ask = None, Bid = 100"]
+                        ["SPY: Bid = -1, Ask = 0", "QQQ: Bid = 100, Ask = None",
+                         "IWM: Bid = 729.03, Ask = 729.1"]
                         if price_type == "quote" else
                         ["Latest trade price for SPY: Price = 0, Size = 1",
                          "Latest trade price for QQQ: Price = None, Size = 2"]
@@ -2076,6 +2225,30 @@ class ScriptSymbolTests(unittest.TestCase):
                 runpy.run_path(str(script), run_name="__main__")
             self.assertEqual(sdk.get_shares_to_trade.call_args.args[:2], ("QQQ", 3))
 
+    def test_submit_scripts_share_option_precedence_and_configured_quantity(self):
+        from alpaca.trading.enums import OrderSide
+
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.env"
+            config.write_text(
+                "STRATEGY_SYMBOLS=QQQ\nSTRATEGY_QUANTITY=3\nDATA_FEED=sip\n"
+                "ALPACA_TRADE_KEY=key\nALPACA_TRADE_SECRET=secret\n"
+            )
+            for name in ("submit_order.py", "submit_callback.py"):
+                with self.subTest(script=name):
+                    sdk = Mock()
+                    sdk.create_trade_clients.return_value = (Mock(), Mock())
+                    sdk.get_position_and_available_shares.return_value = (None, 3, 0)
+                    sdk.get_shares_to_trade.side_effect = RuntimeError("stop before order")
+                    argv = [str(scripts / name), "--config_file", str(config), "--order-type", "limit",
+                            "--side", "sell", "--delta", "0.5"]
+                    with patch("sys.argv", argv), \
+                            patch("MachineTrader.helpers.alpacasdk.AlpacAPI", return_value=sdk), \
+                            self.assertRaisesRegex(RuntimeError, "stop before order"):
+                        runpy.run_path(str(scripts / name), run_name="__main__")
+                    sdk.get_shares_to_trade.assert_called_once_with("QQQ", 3, OrderSide.SELL)
+
     def test_hold_overnight_uses_configured_symbols_and_quantities(self):
         script = Path(__file__).resolve().parents[1] / "scripts" / "hold_overnight.py"
         parse = runpy.run_path(str(script))["parse_arguments"]
@@ -2309,6 +2482,9 @@ class ScriptTradeBlotterTests(unittest.TestCase):
             event.model_dump.return_value = {
                 "event": "fill", "order": {"id": "order-1", "symbol": "SPY"}, "filled_qty": "1",
             }
+            event.order.id = "other"
+            asyncio.run(namespace["handle_trade_update"](event))
+            event.order.id = "order-1"
             asyncio.run(namespace["handle_trade_update"](event))
             with Path(sdk.script_blotter_path()).open(newline="") as handle:
                 rows = list(csv.DictReader(handle))
@@ -2419,6 +2595,172 @@ class GetOrdersTests(unittest.TestCase):
         client.get_orders.side_effect = [first_page, first_page]
         with self.assertRaisesRegex(RuntimeError, "Unable to paginate"):
             get_all_open_orders(client)
+
+
+class OptionChainExportTests(unittest.TestCase):
+    @staticmethod
+    def contract(symbol, side, strike=100, **overrides):
+        from alpaca.trading.enums import ContractType, ExerciseStyle
+
+        values = {
+            "symbol": symbol, "type": ContractType(side), "strike_price": strike,
+            "root_symbol": "USO", "size": "100", "multiplier": "100",
+            "style": ExerciseStyle.AMERICAN, "deliverables": None,
+            "open_interest": "50", "close_price": None, "close_price_date": None,
+        }
+        values.update(overrides)
+        return types.SimpleNamespace(**values)
+
+    @staticmethod
+    def clients(contracts):
+        trading = Mock()
+        trading.get_option_contracts.return_value = types.SimpleNamespace(
+            option_contracts=contracts, next_page_token=None,
+        )
+        trading.get_calendar.return_value = [
+            types.SimpleNamespace(date=date(2026, 12, 24)),
+            types.SimpleNamespace(date=date(2026, 12, 23)),
+        ]
+        data = Mock()
+        data.get_option_chain.return_value = {}
+        data.get_option_bars.return_value = types.SimpleNamespace(data={})
+        return trading, data
+
+    def test_contract_pagination_and_repeated_token(self):
+        from MachineTrader.helpers.option_chain import get_option_contracts
+
+        call = self.contract("USO-C", "call")
+        put = self.contract("USO-P", "put")
+        client = Mock()
+        client.get_option_contracts.side_effect = [
+            types.SimpleNamespace(option_contracts=[call], next_page_token="next"),
+            types.SimpleNamespace(option_contracts=[put], next_page_token=None),
+        ]
+        self.assertEqual(get_option_contracts(client, "USO", date(2026, 12, 23)), [call, put])
+        first, second = [entry.args[0] for entry in client.get_option_contracts.call_args_list]
+        self.assertEqual(first.expiration_date, date(2026, 12, 23))
+        self.assertEqual(first.expiration_date_lte, date(2026, 12, 23))
+        self.assertEqual(first.expiration_date_gte, date(2026, 12, 23))
+        self.assertTrue(first.show_deliverables)
+        self.assertEqual(second.page_token, "next")
+        client.get_option_contracts.side_effect = [
+            types.SimpleNamespace(option_contracts=[], next_page_token="next"),
+            types.SimpleNamespace(option_contracts=[], next_page_token="next"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "repeated"):
+            get_option_contracts(client, "USO", date(2026, 12, 23))
+
+    def test_table_pairs_contracts_preserves_missing_data_and_session_values(self):
+        from MachineTrader.helpers.option_chain import get_option_chain_rows
+
+        call = self.contract("USO-C", "call")
+        second_call = self.contract("USO-C2", "call")
+        put = self.contract("USO-P", "put", close_price="1.20", close_price_date=date(2026, 12, 23))
+        adjusted = self.contract("USO1-C", "call", root_symbol="USO1", size="50")
+        trading, data = self.clients([call, second_call, put, adjusted])
+        data.get_option_chain.return_value = {
+            "USO-C": types.SimpleNamespace(
+                latest_trade=types.SimpleNamespace(price=1.35),
+                latest_quote=types.SimpleNamespace(bid_price=1.3, ask_price=1.4),
+                implied_volatility=0.5749, greeks=types.SimpleNamespace(delta=0.25),
+            ),
+            "USO-P": types.SimpleNamespace(
+                latest_trade=types.SimpleNamespace(price=1.5),
+                latest_quote=None, implied_volatility=None, greeks=None,
+            ),
+        }
+        ny = ZoneInfo("America/New_York")
+        data.get_option_bars.return_value.data = {
+            "USO-C": [
+                types.SimpleNamespace(timestamp=datetime(2026, 12, 23, tzinfo=ny), close=1.1, volume=8),
+                types.SimpleNamespace(timestamp=datetime(2026, 12, 24, tzinfo=ny), close=1.35, volume=12),
+            ],
+            "USO1-C": [
+                types.SimpleNamespace(timestamp=datetime(2026, 12, 23, tzinfo=ny), close=2, volume=99),
+            ],
+        }
+        rows = get_option_chain_rows(trading, data, "USO", date(2026, 12, 30),
+                                     now=datetime(2026, 12, 26, 12, tzinfo=ny))
+        self.assertEqual(len(rows), 3)
+        row, duplicate_strike_row, adjusted_row = rows
+        self.assertEqual((row["Call Symbol"], row["Put Symbol"]), ("USO-C", "USO-P"))
+        self.assertEqual(str(row["Call IV (%)"]), "57.4900")
+        self.assertEqual(str(row["Call Chg"]), "0.25")
+        self.assertEqual(str(row["Put Chg"]), "0.30")
+        self.assertEqual(row["Call Vol"], 12)
+        self.assertEqual((row["Call Bid"], row["Call Ask"]), (1.3, 1.4))
+        self.assertIsNone(row["Put Bid"])
+        self.assertEqual(duplicate_strike_row["Call Symbol"], "USO-C2")
+        self.assertIsNone(duplicate_strike_row["Put Symbol"])
+        self.assertEqual(adjusted_row["Call Symbol"], "USO1-C")
+        self.assertIsNone(adjusted_row["Call Vol"])
+        self.assertIsNone(adjusted_row["Put Symbol"])
+        request = data.get_option_bars.call_args.args[0]
+        self.assertEqual(request.start.date(), date(2026, 12, 23))
+        self.assertEqual(data.get_option_chain.call_args.args[0].expiration_date, date(2026, 12, 30))
+
+    def test_bar_requests_are_batched_and_stale_close_is_not_used(self):
+        from MachineTrader.helpers.option_chain import get_option_chain_rows
+
+        contracts = [
+            self.contract(f"USO-C{i}", "call", strike=i, close_price="1.00",
+                          close_price_date=date(2026, 12, 22))
+            for i in range(101)
+        ]
+        trading, data = self.clients(contracts)
+        data.get_option_chain.return_value = {
+            "USO-C0": types.SimpleNamespace(
+                latest_trade=types.SimpleNamespace(price=2), latest_quote=None,
+                implied_volatility=None, greeks=None,
+            ),
+        }
+        rows = get_option_chain_rows(trading, data, "USO", date(2026, 12, 30),
+                                     now=datetime(2026, 12, 24, 18, tzinfo=timezone.utc))
+        self.assertEqual(len(rows), 101)
+        self.assertIsNone(rows[0]["Call Chg"])
+        batches = [entry.args[0].symbol_or_symbols for entry in data.get_option_bars.call_args_list]
+        self.assertEqual([len(batch) for batch in batches], [100, 1])
+
+    def test_script_writes_csv_with_selected_credentials_and_fails_before_writing(self):
+        from MachineTrader.helpers.option_chain import OPTION_CHAIN_COLUMNS
+
+        script = Path(__file__).resolve().parents[1] / "scripts" / "get_live_options.py"
+        trading, data = self.clients([self.contract("USO-C", "call")])
+        today = datetime.now(ZoneInfo("America/New_York")).date()
+        trading.get_calendar.return_value = [
+            types.SimpleNamespace(date=today - timedelta(days=1)),
+            types.SimpleNamespace(date=today),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.env"
+            config.write_text(
+                f"ALPACA_TRADE_KEY=selected\nALPACA_TRADE_SECRET=secret\nLOG_DIR={directory}\n"
+                "ALPACA_BASE_URL=https://example.test\n"
+            )
+            args = [str(script), "uso", "2026-12-30", "--config_file", str(config)]
+            with patch("sys.argv", args), \
+                    patch("MachineTrader.helpers.option_chain.TradingClient", return_value=trading) as trade_factory, \
+                    patch("MachineTrader.helpers.option_chain.OptionHistoricalDataClient", return_value=data) as data_factory, \
+                    patch.dict("os.environ", {"ALPACA_TRADE_KEY": "stale", "ALPACA_TRADE_SECRET": "stale"}), \
+                    patch("builtins.print"):
+                runpy.run_path(str(script), run_name="__main__")
+            trade_factory.assert_called_once_with("selected", "secret", url_override="https://example.test")
+            data_factory.assert_called_once_with("selected", "secret")
+            files = list(Path(directory).glob("options_USO_2026-12-30_*.csv"))
+            self.assertEqual(len(files), 1)
+            with files[0].open(newline="") as stream:
+                reader = csv.DictReader(stream)
+                self.assertEqual(reader.fieldnames, list(OPTION_CHAIN_COLUMNS))
+                rows = list(reader)
+            self.assertEqual(rows[0]["Call Symbol"], "USO-C")
+            self.assertEqual(rows[0]["Call Last"], "")
+            data.get_option_bars.side_effect = RuntimeError("unavailable")
+            with patch("sys.argv", args), \
+                    patch("MachineTrader.helpers.option_chain.TradingClient", return_value=trading), \
+                    patch("MachineTrader.helpers.option_chain.OptionHistoricalDataClient", return_value=data), \
+                    self.assertRaisesRegex(SystemExit, "unavailable"):
+                runpy.run_path(str(script), run_name="__main__")
+            self.assertEqual(len(list(Path(directory).glob("options_*.csv"))), 1)
 
 
 if __name__ == "__main__":

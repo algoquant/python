@@ -84,6 +84,46 @@ Changing the feed can change market prices and trading decisions. The live data
 proxy reads its feed at startup; restart it after changing `DATA_FEED`.
 For compatibility, `--env-file` and `--env_file` remain aliases for `--config_file`.
 
+### Option-chain CSV
+
+Export all active calls and puts for an underlying and expiration:
+
+```bash
+python3 scripts/get_live_options.py USO 2026-12-23 --config_file /path/to/.env
+python3 scripts/get_live_options.py SPY 2027-01-15 --config_file /path/to/.env
+```
+
+The positional arguments are the underlying symbol and expiration date
+(`YYYY-MM-DD`). Replace the dates with an expiration available for the symbol.
+The script uses `ALPACA_TRADE_KEY` and `ALPACA_TRADE_SECRET` from the selected
+file. The trading endpoint defaults to Alpaca's paper endpoint; set
+`ALPACA_BASE_URL` in the file to use the live trading endpoint with live keys.
+It creates a new timestamped `options_SYMBOL_EXPIRATION_*.csv` in
+`LOG_DIR` (falling back to the process environment and then the current
+directory). Calls appear to the left of the
+strike and puts to the right, with contract symbols at the outer edges.
+IV is expressed as a percentage. Contracts without a matching opposite-side
+contract or market data are retained with blank fields.
+
+For example, the CSV has the following columns and an illustrative row:
+
+```csv
+Call Symbol,Call OI,Call Vol,Call Delta,Call IV (%),Call Chg,Call Bid,Call Ask,Call Last,Strike,Put Last,Put Bid,Put Ask,Put Chg,Put IV (%),Put Delta,Put Vol,Put OI,Put Symbol
+USO261223C00070000,50,12,0.25,57.49,0.25,1.30,1.40,1.35,70,1.50,1.45,1.55,0.30,58.00,-0.75,8,40,USO261223P00070000
+```
+
+If no active contracts match, the CSV contains only its header.
+Open interest comes from contract metadata and may be from an earlier date.
+Volume is the daily bar for the latest US trading session; change is the
+latest trade minus the preceding session's close, when available. Missing bars,
+closes, or snapshots remain blank. Data from the contract list, snapshots and
+bars is retrieved separately and is not an atomic snapshot. Alpaca chooses
+the option snapshot feed based on the account's entitlements: indicative data
+is delayed and its quotes are modified, while OPRA requires the corresponding
+subscription. Daily bars use Alpaca's historical-bars endpoint and its default
+entitlement-dependent timing. These values may therefore differ from the
+Alpaca website; the script stops if a required API request fails.
+
 ### Script symbols
 
 Symbol-driven scripts select symbols from CLI arguments, then the CSV specified
@@ -380,6 +420,17 @@ trade errors to one dated CSV:
 If the file exists, new rows are appended; the `event` column identifies the
 kind of record. Market-data exports and strategy inventory files remain separate.
 
+Both submission scripts accept an explicit limit price:
+
+```bash
+python3 scripts/submit_order.py SPY --side buy --shares 1 --price 730.5 --config_file /path/to/config.env
+python3 scripts/submit_callback.py SPY --side buy --shares 1 --price 730.5 --config_file /path/to/config.env
+```
+
+`--price` must be positive and finite. It implies a limit order, takes
+precedence over `--order-type` and `--delta`, and does not request a quote.
+Without it, the existing quote-and-delta pricing applies.
+
 `scripts/submit_order.py` connects to `TRADE_PROXY_URL` before submitting,
 starting the shared confirmation owner when the address is not listening. It
 records streamed updates for its order and waits until a terminal event; it
@@ -390,6 +441,11 @@ retrying. The owner must use the same trading account as the selected config;
 the fanout does not verify account identity. Restart an older owner if it
 cannot report upstream readiness. Readiness tracking uses alpaca-py's internal
 stream methods; verify compatibility when upgrading alpaca-py.
+
+`scripts/submit_callback.py` shares the submission argument, quote, and order
+helpers but retains its separate direct-stream and status-snapshot behavior.
+When using quote-and-delta pricing, it validates both quote sides. It connects
+its stream after submitting, so early updates may be missed.
 
 Strategy processes append to `STRATEGY_NAME_blotter_YYYYMMDD.csv` using the
 same shared blotter helpers.

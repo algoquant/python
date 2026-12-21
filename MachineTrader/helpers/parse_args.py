@@ -61,6 +61,64 @@ def create_script_arg_parser(*args, **kwargs) -> argparse.ArgumentParser:
     return argparse.ArgumentParser(*args, **kwargs)
 
 
+def _submit_limit_price(value: str) -> float:
+    from MachineTrader.helpers.market_data import require_positive_price
+
+    try:
+        return require_positive_price(value, "limit price")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def add_submit_order_arguments(parser: argparse.ArgumentParser, *, adjustment_name: str) -> None:
+    parser.add_argument("symbol", nargs="?", help="Ticker symbol, e.g. SPY")
+    parser.add_argument("order_type", nargs="?", help="Order type: market or limit")
+    parser.add_argument("side", nargs="?", help="Order side: buy or sell")
+    parser.add_argument("shares", nargs="?", type=float, help="Quantity to trade")
+    parser.add_argument(adjustment_name, nargs="?", type=float, help="Limit price adjustment")
+    parser.add_argument("--order-type", dest="order_type_option", choices=("market", "limit"))
+    parser.add_argument("--side", dest="side_option", choices=("buy", "sell"))
+    parser.add_argument("--shares", dest="shares_option", type=float)
+    parser.add_argument("--delta", dest=f"{adjustment_name}_option", type=float)
+    parser.add_argument("--price", type=_submit_limit_price, help="Explicit limit price; implies a limit order")
+    add_config_file_argument(parser)
+
+
+def resolve_submit_order_inputs(
+    args: argparse.Namespace, *, adjustment_name: str,
+) -> tuple[str, str, str, float, float | None]:
+    symbol = resolve_script_symbol(args.symbol, args.env_file, cli_symbol_file=args.symbol_file_name)
+    if not symbol:
+        symbol = input("Enter symbol: ").strip().upper()
+    if args.price is not None:
+        order_type = "limit"
+    else:
+        order_type = (args.order_type_option or args.order_type or input("Enter order type (market/limit): ")).strip().lower()
+    side = (args.side_option or args.side or input("Enter side (buy/sell): ")).strip().lower()
+    cli_shares = args.shares_option if args.shares_option is not None else args.shares
+    quantities = resolve_script_quantities(
+        [symbol], args.env_file,
+        cli_quantities={symbol: cli_shares} if cli_shares is not None else None,
+        cli_symbol_file=args.symbol_file_name,
+    )
+    if symbol in quantities:
+        shares = quantities[symbol]
+    else:
+        shares_input = input("Enter number of shares to trade (default 1): ").strip()
+        shares = float(shares_input) if shares_input else 1
+    adjustment = None
+    if args.price is None:
+        adjustment = getattr(args, f"{adjustment_name}_option")
+        if adjustment is None:
+            adjustment = getattr(args, adjustment_name)
+        if adjustment is None:
+            adjustment_input = input("Enter price adjustment (default 0.5): ").strip()
+            adjustment = float(adjustment_input) if adjustment_input else 0.5
+    if shares <= 0:
+        raise ValueError(f"Order quantity for {symbol} must be positive.")
+    return symbol, order_type, side, shares, adjustment
+
+
 def add_symbol_file_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--symbol-file-name", "--symbol_file_name", "--SYMBOL_FILE_NAME",

@@ -29,7 +29,37 @@ class _PagedOrdersRequest(GetOrdersRequest):
     before_order_id: str | None = None
 
 
-def create_trading_client_from_env(env_file: str) -> TradingClient:
+def parse_submit_order_side(side: str) -> OrderSide:
+    if side == "buy":
+        return OrderSide.BUY
+    if side == "sell":
+        return OrderSide.SELL
+    raise ValueError("Side must be 'buy' or 'sell'")
+
+
+def build_submit_order_request(
+    symbol: str,
+    qty: float,
+    side: OrderSide,
+    order_type: str,
+    *,
+    limit_price: float | None = None,
+    client_order_id: str | None = None,
+) -> MarketOrderRequest | LimitOrderRequest:
+    if order_type == "market":
+        return MarketOrderRequest(
+            symbol=symbol, qty=qty, side=side, type=order_type,
+            client_order_id=client_order_id, time_in_force=TimeInForce.DAY,
+        )
+    if order_type == "limit":
+        return LimitOrderRequest(
+            symbol=symbol, qty=qty, side=side, type=order_type, limit_price=limit_price,
+            client_order_id=client_order_id, extended_hours=True, time_in_force=TimeInForce.DAY,
+        )
+    raise ValueError("Order type must be 'market' or 'limit'")
+
+
+def resolve_trading_credentials_from_env(env_file: str) -> tuple[str, str]:
     env_path = Path(str(env_file or "").strip()).expanduser()
     if not env_path.is_file():
         raise ValueError(f"Trading environment file not found: {env_path}")
@@ -41,6 +71,11 @@ def create_trading_client_from_env(env_file: str) -> TradingClient:
         raise ValueError(
             f"Trading environment file must define ALPACA_TRADE_KEY and ALPACA_TRADE_SECRET: {env_path}"
         )
+    return trade_key, trade_secret
+
+
+def create_trading_client_from_env(env_file: str) -> TradingClient:
+    trade_key, trade_secret = resolve_trading_credentials_from_env(env_file)
     return TradingClient(trade_key, trade_secret)
 
 

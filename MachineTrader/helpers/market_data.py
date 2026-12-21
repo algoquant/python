@@ -17,6 +17,7 @@ from alpaca.data.live.stock import StockDataStream
 from alpaca.data.live.websocket import RunState
 from alpaca.data.enums import DataFeed
 from alpaca.data.requests import StockLatestBarRequest, StockLatestQuoteRequest, StockLatestTradeRequest
+from alpaca.trading.enums import OrderSide
 from dotenv import dotenv_values
 from MachineTrader.helpers.timestamp_utils import coerce_market_datetime_ny
 
@@ -48,6 +49,24 @@ def quote_prices(quote, symbol: str) -> tuple[float, float]:
         require_positive_price(quote.ask_price, f"ask price for {symbol}"),
         require_positive_price(quote.bid_price, f"bid price for {symbol}"),
     )
+
+
+def fetch_order_reference_quote(
+    client: StockHistoricalDataClient, symbol: str, feed: DataFeed, side: OrderSide, *, validate_both: bool = False,
+) -> tuple[Any, float]:
+    if side not in (OrderSide.BUY, OrderSide.SELL):
+        raise ValueError("Side must be 'buy' or 'sell'")
+    with market_data_errors(f"latest quote for {symbol}"):
+        request = StockLatestQuoteRequest(symbol_or_symbols=symbol, feed=feed)
+        quote = client.get_stock_latest_quote(request)[symbol]
+        if validate_both:
+            ask, bid = quote_prices(quote, symbol)
+            price = ask if side == OrderSide.BUY else bid
+        elif side == OrderSide.BUY:
+            price = require_positive_price(quote.ask_price, f"ask price for {symbol}")
+        else:
+            price = require_positive_price(quote.bid_price, f"bid price for {symbol}")
+    return quote, price
 
 
 def fetch_latest_stock_quotes(

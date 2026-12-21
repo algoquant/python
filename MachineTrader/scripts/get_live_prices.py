@@ -90,7 +90,7 @@ def main():
         with stop_on_market_data_error("latest quotes"):
             quotes = fetch_latest_stock_quotes(data_client, symbols, data_feed)
         for symbol, (ask_price, bid_price) in quotes.items():
-            print(f"{symbol}: Ask = {ask_price}, Bid = {bid_price}")
+            print(f"{symbol}: Bid = {bid_price}, Ask = {ask_price}")
     elif args.type == "trade":
         print(f"Latest trade prices")
         with stop_on_market_data_error("latest trades"):
@@ -128,7 +128,7 @@ response = requests.get(
 json_data = response.json()
 ask_price = json_data["quotes"][symbol]["ap"]
 bid_price = json_data["quotes"][symbol]["bp"]
-print(f"Endpoint latest quotes for {symbol}: Ask = {ask_price}, Bid = {bid_price}")
+print(f"Endpoint latest quotes for {symbol}: Bid = {bid_price}, Ask = {ask_price}")
 
 
 ### Get the latest OHLCV bar of prices

@@ -336,6 +336,16 @@ async def consume_confirmation_fanout(
             await asyncio.sleep(max(0.5, float(reconnect_delay)))
 
 
+async def record_matching_trade_update(
+    event_data: Any, *, order_id: str, record_event: Callable[[str, dict[str, Any]], str],
+) -> None:
+    if str(event_data.order.id) != order_id:
+        return
+    event = convert_to_nytzone(event_data.model_dump())
+    order = event.pop("order", {})
+    record_event("confirmation", {**order, **event})
+
+
 async def verify_confirmation_fanout(
     url: str,
     *,

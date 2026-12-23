@@ -251,6 +251,14 @@ python3 -m MachineTrader.strategies.master_driver SPY \
 
 A strategy request does not submit an Alpaca order directly. The driver applies execution policy, including market-versus-limit choice, order tracking, cancellation, sign-flip handling, and broker-confirmation processing.
 
+After a data proxy disconnect or connection error, live drivers retry after
+60 seconds. Trade-confirmation stream retries are independent.
+
+If the proxy's Alpaca WebSocket closes unexpectedly, the proxy restarts its
+listener and retries the upstream connection after 60 seconds. Further
+connection failures are retried at the same interval. Authentication and
+other market-data errors still stop the proxy.
+
 Do not use live credentials for a first import or syntax check. Use the no-op strategy and a non-trading environment when testing package wiring.
 
 ## Momentum driver
@@ -379,7 +387,7 @@ Strategy names are runtime inputs. Do not delete a strategy merely because it ha
 | `order_management.py` | Shared order execution policy |
 | `confirmation_stream.py` | Streaming broker confirmations |
 | `calc_pnls.py` | Position and PnL calculations |
-| `calc_ema_class.py` | Stateful EMA and z-score calculations |
+| `calc_ema.py` | Stateful EMA and z-score calculations |
 | `timestamp_utils.py` | Timestamp normalization and New York conversion |
 | `markets.py` | Market-calendar behavior |
 | `file_handlers.py` | Strategy report and blotter output helpers |
@@ -529,7 +537,19 @@ Live and replay drivers can write several classes of output under the configured
 - end-of-day reports; and
 - persisted local position queues.
 
+For `strat_ratchet_single`, the heartbeat labels the EMA as `price_ema`.
+The tick EMA and tick-to-bar streaming scripts also use `price_ema` as their
+CSV column. They reject existing files with incompatible headers; move or
+rename an older file, or use a different output directory, before restarting.
+
 Backtests should write under a separate backtest output directory. Never use a live data or live log directory as a throwaway test target.
+
+Strategies that log indicators append to `LOG_DIR/STRATEGY_NAME_ema.csv`.
+Each row contains `timestamp`, `symbol`, `zscore`, `ema`, and `volatility`;
+unavailable values are `NA`. The values retain each strategy's indicator
+definitions; for `strat_sharpema`, `zscore` contains its SharpEMA signal and
+`ema` its return EMA. The file spans trading days. Existing dated z-score,
+EMA, and volatility files are left unchanged and are not imported.
 
 Strategy EOD reports append to `LOG_DIR/STRATEGY_NAME_EODreports.csv`, unless
 an explicit EOD report path is configured. Live drivers write them five minutes

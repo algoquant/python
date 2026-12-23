@@ -42,6 +42,7 @@ from MachineTrader.helpers.driver_common import rounded_print as _rounded_print
 from MachineTrader import GetArgs, start_heartbeat_task
 from MachineTrader.helpers.file_writing_helpers import sync_strategy_daily_file_names
 from MachineTrader.helpers.file_handlers import append_strategy_symbol_indicator_csvs
+from MachineTrader.helpers.live_data import PROXY_RECONNECT_DELAY_SECONDS
 
 
 def print(*args, **kwargs):
@@ -346,7 +347,7 @@ async def run_proxy_stream():
     """
     # Reconnect on transient proxy disconnects, then fall back to SDK data client.
     data_proxy_url = os.getenv("DATA_PROXY_URL", "ws://localhost:8765")
-    reconnect_delay = 5
+    reconnect_delay = PROXY_RECONNECT_DELAY_SECONDS
     max_proxy_retries = 3
     retry_count = 0
     heartbeat_task = start_heartbeat_task(
@@ -372,10 +373,14 @@ async def run_proxy_stream():
                                 await trade_bars(event)
                         except Exception as e:
                             print(f"Error processing proxy message: {e}")
+                print(f"Proxy WebSocket closed. Reconnecting in {reconnect_delay} seconds...")
             except Exception as e:
                 retry_count += 1
+                if retry_count >= max_proxy_retries:
+                    print(f"Proxy WebSocket error: {e}. Proxy retries exhausted.")
+                    break
                 print(f"Proxy WebSocket error: {e}. Reconnecting in {reconnect_delay} seconds...")
-                await asyncio.sleep(reconnect_delay)
+            await asyncio.sleep(reconnect_delay)
     finally:
         heartbeat_task.cancel()
 

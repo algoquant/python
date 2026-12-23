@@ -22,6 +22,13 @@ SOURCE_DIR = "/Users/jerzy/Develop/trading/config/"
 SYMBOL_FILE_NAME = "/Users/jerzy/Develop/trading/config/stock_symbols.csv"
 # The trading logs directory name
 LOG_DIR = "/Users/jerzy/Develop/trading/logs/"
+# The live prices output directory name
+DATA_DIR_NAME = "/Users/jerzy/Develop/data/minutes/live"
+
+# Proxy start and end times
+PROXY_START_TIME = 07:30:00
+PROXY_END_TIME = 18:00:00
+
 
 # Trading account information
 ACCTNAME = "finance+pta13@aivelocityfund.com"

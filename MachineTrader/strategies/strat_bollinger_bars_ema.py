@@ -85,7 +85,7 @@ from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.data.enums import DataFeed
 import websockets
 # sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from MachineTrader.helpers.calc_ema_class import EMACalculator
+from MachineTrader.helpers.calc_ema import EMACalculator
 from MachineTrader.helpers.alpacasdk import AlpacAPI, Trading
 from MachineTrader.helpers.driver_common import dollar_vol_floor as _dollar_vol_floor, rounded_print as _rounded_print
 from MachineTrader.helpers.master_driver_execution import handle_trade_update_signed_queue
@@ -704,7 +704,7 @@ async def trade_bars(bar_event):
 
     ### Calculate the Z-score, EMA price, and price volatility
     dollar_vol_floor = _dollar_vol_floor(price_last, vol_floor)
-    zscore, ema_price, price_vol = EMAC.calc_zscore_price_weighted(
+    zscore, price_ema, price_vol = EMAC.calc_zscore_price_weighted(
         price_last,
         alpha,
         volume_last,
@@ -714,7 +714,7 @@ async def trade_bars(bar_event):
         metric_file_owner,
         minute_bars={trade_symbol: {"t": barobj.timestamp}},
         zscores_by_symbol={trade_symbol: float(zscore)},
-        ema_by_symbol={trade_symbol: float(ema_price)},
+        ema_by_symbol={trade_symbol: float(price_ema)},
         volatility_by_symbol={trade_symbol: float(price_vol)},
         symbol_order=[trade_symbol],
     )
@@ -736,7 +736,7 @@ async def trade_bars(bar_event):
     # Calculate the take profit level
     take_profit_level = take_profit_factor * price_vol
 
-    print(f"📊 Time: {date_time}, Symbol: {barobj.symbol}, Z-score: {zscore:.2f}, Price: {price_last}, EMA: {ema_price:.2f}, Vol: {price_vol:.4f}")
+    print(f"📊 Time: {date_time}, Symbol: {barobj.symbol}, Z-score: {zscore:.2f}, Price: {price_last}, EMA: {price_ema:.2f}, Vol: {price_vol:.4f}")
     print(f"💼 Position: {position_shares} shares, Pending orders: {len(orders_list)} (Buy: {num_buy_orders}, Sell: {num_sell_orders}), Unrealized P&L: ${pnl_unreal:.2f}, Take Profit Level: ${take_profit_level:.2f}, Realized P&L: ${pnl_real:.2f}")
     print(f"📋 Current position queue: {position_queue.get(str(trade_symbol).upper(), [])}")
     # Print the current pending order IDs
@@ -746,7 +746,7 @@ async def trade_bars(bar_event):
         {
             "date_time": date_time,
             "price": price_last,
-            "ema": ema_price,
+            "ema": price_ema,
             "volatility": price_vol,
             "zscore": zscore,
             "take_profit_level": take_profit_level,
@@ -866,7 +866,7 @@ async def trade_bars(bar_event):
         "date_time": date_time,
         "symbol": barobj.symbol,
         "price": barobj.close,
-        "ema": ema_price,
+        "ema": price_ema,
         "volatility": price_vol,
         "zscore": zscore,
         "order": trade_side,

@@ -108,6 +108,7 @@ from typing import Any, Callable
 
 import websockets
 from alpaca.trading.enums import OrderSide, TimeInForce
+from MachineTrader.helpers.live_data import PROXY_RECONNECT_DELAY_SECONDS
 from MachineTrader.helpers.parse_args import add_config_file_argument
 
 DEFAULT_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
@@ -1304,6 +1305,21 @@ class MasterDriver(CommonDriver):
         pnl_real_text = self._fmt_optional_number(float(pnl_real_total), precision=6)
         pnl_unreal_text = self._fmt_optional_number(float(pnl_unreal_total), precision=6)
 
+        heartbeat_indicators: dict[str, str] = {}
+        if any(
+            getattr(fn, "__module__", "") == "MachineTrader.strategies.strat_ratchet_single"
+            for fn in self.strategy_functions
+        ):
+            indicators = self._extract_symbol_indicators(stock_symbol)
+            heartbeat_indicators = {
+                "zscore": self._fmt_optional_number(indicators.get("zscore"), precision=6),
+                "price_ema": self._fmt_optional_number(indicators.get("ema"), precision=6),
+                "return_vol": self._fmt_optional_number(indicators.get("volatility"), precision=6),
+            }
+
+        heartbeat_indicator_text = "".join(
+            f"{key}={value} | " for key, value in heartbeat_indicators.items()
+        )
         heartbeat_message = (
             f"timestamp={heartbeat_timestamp_text} | "
             f"symbol={display_symbol} | "
@@ -1312,6 +1328,7 @@ class MasterDriver(CommonDriver):
             f"pnlReal={pnl_real_text} | "
             f"pnlUnreal={pnl_unreal_text} | "
             f"limit_orders={open_limit_count} | "
+            f"{heartbeat_indicator_text}"
             f"broker_message={broker_response_message}"
         )
         heartbeat_message = self._normalize_console_csv_message_fields(heartbeat_message)
@@ -1326,6 +1343,7 @@ class MasterDriver(CommonDriver):
                 "pnlReal": pnl_real_text,
                 "pnlUnreal": pnl_unreal_text,
                 "limit_orders": int(open_limit_count),
+                **heartbeat_indicators,
                 "broker_message": broker_response_message,
                 "message": heartbeat_message,
             },
@@ -1540,9 +1558,6 @@ class MasterDriver(CommonDriver):
             indicator_snapshot["last_return"] = hint.get("last_return")
             indicator_snapshot["last_return_sign"] = hint.get("last_return_sign")
 
-        if all(indicator_snapshot.get(k) is not None for k in ("zscore", "ema", "volatility")):
-            return indicator_snapshot
-
         for fn in self.strategy_functions:
             module_name = str(getattr(fn, "__module__", "") or "").strip()
             if not module_name:
@@ -1563,12 +1578,10 @@ class MasterDriver(CommonDriver):
             if not isinstance(indicators, dict):
                 continue
 
-            if indicator_snapshot.get("zscore") is None:
-                indicator_snapshot["zscore"] = indicators.get("zscore")
-            if indicator_snapshot.get("ema") is None:
-                indicator_snapshot["ema"] = indicators.get("ema")
-            if indicator_snapshot.get("volatility") is None:
-                indicator_snapshot["volatility"] = indicators.get("volatility")
+            for indicator_name in ("zscore", "ema", "volatility"):
+                current_value = indicators.get(indicator_name)
+                if current_value is not None:
+                    indicator_snapshot[indicator_name] = current_value
             if indicator_snapshot.get("target") is None:
                 indicator_snapshot["target"] = indicators.get("target")
             if indicator_snapshot.get("entry_target") is None:
@@ -2453,12 +2466,13 @@ class MasterDriver(CommonDriver):
                                         )
                                         continue
                     self._proxy_stream_connected_at = None
+                    print("🔄 ", f"Proxy stream closed. Reconnecting in {PROXY_RECONNECT_DELAY_SECONDS}s...")
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     self._proxy_stream_connected_at = None
-                    print("🔄 ", f"Proxy stream error: {exc}. Reconnecting in 5s...")
-                    await asyncio.sleep(5)
+                    print("🔄 ", f"Proxy stream error: {exc}. Reconnecting in {PROXY_RECONNECT_DELAY_SECONDS}s...")
+                await asyncio.sleep(PROXY_RECONNECT_DELAY_SECONDS)
         finally:
             confirmation_task.cancel()
             heartbeat_task.cancel()

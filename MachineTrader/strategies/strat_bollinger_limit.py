@@ -208,7 +208,7 @@ from pathlib import Path
 from typing import Any
 
 import MachineTrader.helpers.file_handlers as _file_handlers
-from MachineTrader.helpers.calc_ema_class import EMACalculator
+from MachineTrader.helpers.calc_ema import EMACalculator
 from MachineTrader.helpers.driver_common import (
     NY_TZ as _NY_TZ,
     cap_target_position as _cap_target_position,
@@ -328,7 +328,7 @@ class BollingerState:
         )
 
         volume_last = float(bar.get("v", bar.get("volume", 1.0)) or 1.0)
-        zscore, ema_price, volatility = self.emac.calc_zscore_price_return(
+        zscore, price_ema, volatility = self.emac.calc_zscore_price_return(
             price_last,
             alpha,
             volume_last,
@@ -336,14 +336,14 @@ class BollingerState:
         )
         strategy_log("📊 ", 
             f"[strat_bollinger_limit] symbol={self.symbol} "
-            f"ema_price={float(ema_price):.6f} zscore={float(zscore):.6f} volatility={float(volatility):.6f} risk_premium={float(risk_premium):.6f}"
+            f"price_ema={float(price_ema):.6f} zscore={float(zscore):.6f} volatility={float(volatility):.6f} risk_premium={float(risk_premium):.6f}"
         )
 
         if not allow_trade_submissions:
             strategy_log(
                 "🛌 ",
                 f"[strat_bollinger_limit] symbol={self.symbol} outside trading window {start_time_str}-{end_time_str}; indicators only: "
-                f"ema_price={float(ema_price):.6f} zscore={float(zscore):.6f} volatility={float(volatility):.6f}. "
+                f"price_ema={float(price_ema):.6f} zscore={float(zscore):.6f} volatility={float(volatility):.6f}. "
                 "No trade orders outside the trading window."
             )
             self.indicators.update(
@@ -351,7 +351,7 @@ class BollingerState:
                     "price": price_last,
                     "last_return": float(self.indicators.get("last_return", 0.0) or 0.0),
                     "last_return_sign": int(self.indicators.get("last_return_sign", 0) or 0),
-                    "ema": float(ema_price),
+                    "ema": float(price_ema),
                     "volatility": float(volatility),
                     "zscore": float(zscore),
                     "position": float(context.positions.get(self.symbol, {}).get("qty", 0.0) or 0.0),
@@ -485,7 +485,7 @@ class BollingerState:
                 "price": price_last,
                 "last_return": float(current_return),
                 "last_return_sign": int(current_return_sign),
-                "ema": float(ema_price),
+                "ema": float(price_ema),
                 "volatility": float(volatility),
                 "zscore": float(zscore),
                 "position": current_position,
@@ -564,7 +564,7 @@ class BollingerState:
                         "take_profit_factor": float(take_profit_factor),
                         "minute": context.minute_key,
                         "price": price_last,
-                        "ema": float(ema_price),
+                        "ema": float(price_ema),
                         "volatility": float(volatility),
                         "zscore": float(zscore),
                         "position": current_position,
@@ -616,7 +616,7 @@ class BollingerState:
                         "risk_premium": float(risk_premium),
                         "minute": context.minute_key,
                         "price": price_last,
-                        "ema": float(ema_price),
+                        "ema": float(price_ema),
                         "volatility": float(volatility),
                         "adjustment": float(adjustment),
                         "limit_step": float(step_size),

@@ -64,7 +64,7 @@ import MachineTrader.helpers.file_handlers as _file_handlers
 from dataclasses import dataclass, field
 from typing import Any
 
-from MachineTrader.helpers.calc_ema_class import EMACalculator
+from MachineTrader.helpers.calc_ema import EMACalculator
 from MachineTrader.helpers.timestamp_utils import coerce_market_datetime_ny as _coerce_market_datetime_ny
 from MachineTrader.helpers.driver_common import (
     calculate_zscore_target as _calculate_zscore_target,
@@ -115,7 +115,7 @@ class MomentumTrendState:
         volume_last = float(bar.get("v", bar.get("volume", 1.0)) or 1.0)
         alpha = _strategy_param_float(context.strategy_params, "alpha", self.alpha)
         dollar_vol_floor = _strategy_dollar_vol_floor(context.strategy_params, price_last, self.vol_floor)
-        zscore, ema_price, return_vol = self.emac.calc_zscore_price_return_weighted(
+        zscore, price_ema, return_vol = self.emac.calc_zscore_price_return_weighted(
             price_last,
             alpha,
             volume_last,
@@ -125,7 +125,7 @@ class MomentumTrendState:
             {
                 "price_previous": self.indicators.get("price"),
                 "price": float(price_last),
-                "ema": float(ema_price),
+                "ema": float(price_ema),
                 "volatility": float(return_vol),
                 "zscore": float(zscore),
             }
@@ -139,7 +139,7 @@ class MomentumTrendState:
             return 0.0
 
         price_last = float(self.indicators["price"])
-        ema_price = float(self.indicators["ema"])
+        price_ema = float(self.indicators["ema"])
         return_vol = float(self.indicators["volatility"])
         zscore = float(self.indicators["zscore"])
         reverse_enabled = _strategy_param_bool(
@@ -251,7 +251,7 @@ class MomentumTrendState:
                 "price": price_last,
                 "last_return": float(current_return),
                 "last_return_sign": current_return_sign,
-                "ema": float(ema_price),
+                "ema": float(price_ema),
                 "volatility": float(return_vol),
                 "zscore": float(zscore),
                 "configured_quantity": float(quantity),
@@ -291,7 +291,7 @@ class MomentumTrendState:
                 "convert_market_to_limit_when_closed": True,
                 "minute": context.minute_key,
                 "price": price_last,
-                "ema": float(ema_price),
+                "ema": float(price_ema),
                 "volatility": float(return_vol),
                 "return_vol": float(return_vol),
                 "zscore": float(zscore),

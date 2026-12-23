@@ -533,6 +533,16 @@ def _append_dict_row(path: Path, fieldnames: list[str], row: dict[str, Any], *, 
     _append_dict_rows(path, fieldnames, [row], encoding=encoding)
 
 
+def validate_csv_header(path: str | Path, fieldnames: list[str], *, description: str = "CSV") -> None:
+    """Reject an existing CSV whose columns differ from the expected schema."""
+    path = Path(path)
+    if path.exists():
+        with open(path, "r", newline="", encoding="utf-8") as existing_file:
+            existing_header = next(csv.reader(existing_file), [])
+        if existing_header != fieldnames:
+            raise ValueError(f"Incompatible {description} header in {path}")
+
+
 def _strategy_name_from_owner(owner) -> str:
     strategy_params = getattr(owner, "strategy_params", {})
     if isinstance(strategy_params, dict):
@@ -1207,7 +1217,7 @@ def print_heartbeat_csv_path(driver):
 
 
 def build_strategy_ema_csv_path(owner) -> Path:
-    default_name = _strategy_daily_csv_name(owner, "ema")
+    default_name = f"{_strategy_name_from_owner(owner)}_ema.csv"
     return _resolve_log_csv_path(default_name, owner)
 
 
@@ -1292,29 +1302,30 @@ def append_strategy_symbol_indicator_csvs(
     if isinstance(strategy_params, dict) and strategy_params.get("disable_live_reporting", False):
         return ""
 
-    path = append_strategy_symbol_metric_csv(
-        owner,
-        minute_bars=minute_bars,
-        values_by_symbol=zscores_by_symbol,
-        symbol_order=symbol_order,
-        stem="zscore",
-    )
-    if isinstance(ema_by_symbol, dict) and ema_by_symbol:
-        append_strategy_symbol_metric_csv(
-            owner,
-            minute_bars=minute_bars,
-            values_by_symbol=ema_by_symbol,
-            symbol_order=symbol_order,
-            stem="ema",
+    timestamp_text = _timestamp_from_minute_bars(minute_bars, timezone=NY_TZ)
+    if not timestamp_text:
+        return ""
+    symbols = ordered_symbol_columns(symbol_order)
+    if not symbols:
+        symbols = ordered_symbol_columns(
+            list(zscores_by_symbol) + list(ema_by_symbol or {}) + list(volatility_by_symbol or {})
         )
-    if isinstance(volatility_by_symbol, dict) and volatility_by_symbol:
-        append_strategy_symbol_metric_csv(
-            owner,
-            minute_bars=minute_bars,
-            values_by_symbol=volatility_by_symbol,
-            symbol_order=symbol_order,
-            stem="vol",
-        )
+    if not symbols:
+        return ""
+
+    fieldnames = ["timestamp", "symbol", "zscore", "ema", "volatility"]
+    path = build_strategy_ema_csv_path(owner)
+    validate_csv_header(path, fieldnames, description="indicator CSV")
+
+    metric_values = (zscores_by_symbol, ema_by_symbol or {}, volatility_by_symbol or {})
+    rows = []
+    for symbol in symbols:
+        row = {"timestamp": timestamp_text, "symbol": symbol}
+        for field, values in zip(fieldnames[2:], metric_values):
+            value = values.get(symbol)
+            row[field] = "NA" if value is None else _format_optional_number(value, precision=6)
+        rows.append(row)
+    _append_dict_rows(path, fieldnames, rows)
     return str(path)
 
 

@@ -26,6 +26,8 @@ DATA_PROXY_URL=ws://localhost:8766). If unset or omitted from the URL, port 8765
 On each received bar or heartbeat, the proxy checks the environment file and
 symbol file for changes. The schedule and symbols are reloaded; CLI symbols
 remain authoritative. Other settings, including the listener port, require a restart.
+After an unexpected upstream WebSocket closure, the proxy restarts after
+60 seconds and continues retrying connection failures at that interval.
 
 Then you can run a streaming script in another terminal:
     python3 stream_bars_single_proxy.py SPY
@@ -65,6 +67,7 @@ from MachineTrader.helpers.market_data import (
     resolve_data_feed, resolve_iex_data_credentials, validate_bar_event,
 )
 from MachineTrader.helpers.live_data import (
+    PROXY_RECONNECT_DELAY_SECONDS,
     complete_symbol_bar_set,
     event_datetime_ny,
     minute_key_from_datetime,
@@ -177,6 +180,14 @@ def print(*args, **kwargs):
 
 def _log_proxy_error(message: str) -> None:
     append_proxy_error_csv(message, PROXY_ERROR_DIR, timezone=NY_TZ)
+
+
+class ProxyStreamDisconnected(MarketDataError):
+    """The upstream WebSocket closed unexpectedly."""
+
+
+class ProxyConnectionFailure(MarketDataError):
+    """The upstream connection could not be established."""
 
 
 def _optional_float_setting(name: str, default: float | None) -> float | None:
@@ -547,8 +558,11 @@ async def relay_alpaca_stream():
                         upstream_reconfigure_requested = False
                         continue
                     _log_proxy_error(f"Connection closed: {e}")
-                    raise market_data_error("proxy stream", e) from e
-                except (asyncio.TimeoutError, websockets.WebSocketException, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                    raise ProxyStreamDisconnected(str(market_data_error("proxy stream", e))) from e
+                except (asyncio.TimeoutError, websockets.WebSocketException, OSError) as e:
+                    _log_proxy_error(f"Error in Alpaca stream: {e}")
+                    raise ProxyConnectionFailure(str(market_data_error("proxy stream", e))) from e
+                except (ValueError, KeyError, TypeError, AttributeError) as e:
                     _log_proxy_error(f"Error in Alpaca stream: {e}")
                     raise market_data_error("proxy stream", e) from e
                 finally:
@@ -556,7 +570,7 @@ async def relay_alpaca_stream():
                     upstream_reconfigure_requested = False
         except (OSError, websockets.WebSocketException, asyncio.TimeoutError) as e:
             _log_proxy_error(f"Connection error: {e}")
-            raise market_data_error("proxy connection", e) from e
+            raise ProxyConnectionFailure(str(market_data_error("proxy connection", e))) from e
 
         except KeyboardInterrupt:
             print("[Alpaca Proxy] Relay stopped by user.")
@@ -717,9 +731,27 @@ async def proxy_heartbeat_loop():
 # --------- Add main entry point to start the proxy server and relay ---------
 
 async def main():
+    acquire_proxy_lock(force_start)
+    recovering = False
+    while True:
+        try:
+            await _run_proxy_server()
+            return
+        except ProxyStreamDisconnected as exc:
+            recovering = True
+            error_text = str(exc)
+        except ProxyConnectionFailure as exc:
+            if not recovering:
+                raise
+            error_text = str(exc)
+        print(f"[Alpaca Proxy] {error_text}. Restarting in {PROXY_RECONNECT_DELAY_SECONDS} seconds...")
+        _clear_stale_market_data()
+        await asyncio.sleep(PROXY_RECONNECT_DELAY_SECONDS)
+
+
+async def _run_proxy_server():
     global proxy_lock_file, relay_task_handle
 
-    acquire_proxy_lock(force_start)
     downstream_ping_interval = _optional_float_setting("ALPACA_PROXY_DOWNSTREAM_PING_INTERVAL_SECONDS", None)
     downstream_ping_timeout = _optional_float_setting("ALPACA_PROXY_DOWNSTREAM_PING_TIMEOUT_SECONDS", None)
     downstream_close_timeout = _optional_float_setting("ALPACA_PROXY_DOWNSTREAM_CLOSE_TIMEOUT_SECONDS", 10.0)
@@ -763,7 +795,11 @@ async def main():
             (heartbeat_task, relay_task_handle, server_task),
             return_when=asyncio.FIRST_COMPLETED,
         )
+        if relay_task_handle in done:
+            relay_task_handle.result()
         for task in done:
+            if task is relay_task_handle:
+                continue
             task.result()
         if server_task not in done:
             raise market_data_error("proxy stream", "Relay stopped unexpectedly")

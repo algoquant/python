@@ -97,7 +97,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import MachineTrader.helpers.file_handlers as _file_handlers
-from MachineTrader.helpers.calc_ema_class import EMACalculator
+from MachineTrader.helpers.calc_ema import EMACalculator
 from MachineTrader.helpers.driver_common import (
     calculate_inventory_price_buffer as _calculate_inventory_price_buffer,
     calculate_inventory_price_shift as _calculate_inventory_price_shift,
@@ -149,7 +149,7 @@ class StrategyState:
         alpha = _strategy_param_float(context.strategy_params, "alpha", self.alpha)
         dollar_vol_floor = _strategy_dollar_vol_floor(context.strategy_params, price_last, self.vol_floor)
 
-        zscore, ema_price, return_vol = self.emac.calc_zscore_price_diff_emm(
+        zscore, price_ema, return_vol = self.emac.calc_zscore_price_diff_emm(
             price_last,
             alpha,
             volume_last,
@@ -158,7 +158,7 @@ class StrategyState:
         self.indicators.update(
             {
                 "price": float(price_last),
-                "ema": float(ema_price),
+                "ema": float(price_ema),
                 "volatility": float(return_vol),
                 "zscore": float(zscore),
             }

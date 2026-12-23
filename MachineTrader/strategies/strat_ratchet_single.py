@@ -1,5 +1,5 @@
 """
-strat_ratchet - An intraday mean-reversion strategy using the Z-score as a rich/cheap indicator and market orders.
+strat_ratchet_single - An intraday mean-reversion strategy using the Z-score as a rich/cheap indicator and market orders.
 ==================================================================
 
 Overview
@@ -50,21 +50,21 @@ Examples
 --------
 Run ratchet with default .env environment file:
 
-    python3 -m MachineTrader.strategies.master_driver SPY \\
+    python3 -m MachineTrader.strategies.master_driver SPY \
         --strategy MachineTrader.strategies.strat_ratchet_single:call_back
 
 
 Run ratchet with custom environment file:
 
-    python3 -m MachineTrader.strategies.master_driver SPY \\
-        --strategy MachineTrader.strategies.strat_ratchet_single:call_back \\
+    python3 -m MachineTrader.strategies.master_driver SPY \
+        --strategy MachineTrader.strategies.strat_ratchet_single:call_back \
         --config_file /tmp/ratchet.env
 
 Backtest one trading day:
 
-    python3 -m MachineTrader.strategies.master_backtest \\
-        --strategy MachineTrader.strategies.strat_ratchet_single:call_back \\
-        --config_file /tmp/ratchet.env \\
+    python3 -m MachineTrader.strategies.master_backtest \
+        --strategy MachineTrader.strategies.strat_ratchet_single:call_back \
+        --config_file /tmp/ratchet.env \
         --date 2026-09-04
 
 """
@@ -76,7 +76,7 @@ import MachineTrader.helpers.file_handlers as _file_handlers
 from dataclasses import dataclass, field
 from typing import Any
 
-from MachineTrader.helpers.calc_ema_class import EMACalculator
+from MachineTrader.helpers.calc_ema import EMACalculator
 from MachineTrader.helpers.driver_common import (
     calculate_zscore_target as _calculate_zscore_target,
     cap_target_position as _cap_target_position,
@@ -154,7 +154,7 @@ class BollingerState:
         )
 
         volume_last = float(bar.get("v", bar.get("volume", 1.0)) or 1.0)
-        zscore, ema_price, return_vol = self.emac.calc_zscore_price_return_weighted(
+        zscore, price_ema, return_vol = self.emac.calc_zscore_price_diff_emm(
             price_last,
             alpha,
             volume_last,
@@ -357,7 +357,7 @@ class BollingerState:
                 "price": price_last,
                 "last_return": float(current_return),
                 "last_return_sign": current_return_sign,
-                "ema": float(ema_price),
+                "ema": float(price_ema),
                 "volatility": float(return_vol),
                 "zscore": float(zscore),
                 "configured_quantity": float(quantity),
@@ -428,7 +428,7 @@ class BollingerState:
                     "reset_limit_calculator": bool(take_profit_triggered),
                     "minute": context.minute_key,
                     "price": price_last,
-                    "ema": float(ema_price),
+                    "ema": float(price_ema),
                     "volatility": float(return_vol),
                     "zscore": float(zscore),
                     "position": current_position,

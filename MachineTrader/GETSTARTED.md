@@ -43,6 +43,8 @@ Subscribe to trade confirm stream\
   python3 stream_confirmations.py --config_file /Users/jerzy/Develop/trading/config/config_example
 
 
+Start the live data proxy\
+    python3 live_data_proxy.py SPY --config_file /Users/jerzy/Develop/trading/config/config_example
 
 Read blotter\
 
@@ -62,4 +64,6 @@ Liquidate positions using market orders\
 
 
 Launch a strategy\
+    python3 -m MachineTrader.strategies.master_driver SPY  --strategy MachineTrader.strategies.strat_ratchet_single:call_back --config_file /Users/jerzy/Develop/trading/config/config_example
+
 

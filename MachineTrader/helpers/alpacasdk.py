@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from dotenv import load_dotenv
 from typing import Optional, Callable, Any
 from MachineTrader.helpers.markets import Markets
+from MachineTrader.helpers.live_data import PROXY_RECONNECT_DELAY_SECONDS
 from MachineTrader.helpers.mt_file_handlers import FileMan
 from MachineTrader.helpers.api_responses import (
     event_in_group,
@@ -1995,7 +1996,7 @@ class AlpacAPI:
         symbol,
         handle_bar_event,
         data_proxy_url=None,
-        reconnect_delay=5,
+        reconnect_delay=PROXY_RECONNECT_DELAY_SECONDS,
         max_proxy_retries=3,
         on_fallback_direct=None,
     ):
@@ -2022,11 +2023,16 @@ class AlpacAPI:
                                     await handle_bar_event(event)
                             except Exception as e:
                                 print(f"Error processing proxy message: {e}")
+                    self.proxy_connected = False
+                    print(f"Proxy WebSocket closed. Reconnecting in {reconnect_delay} seconds...")
                 except Exception as e:
                     self.proxy_connected = False
                     retry_count += 1
+                    if retry_count >= max_proxy_retries:
+                        print(f"Proxy WebSocket error: {e}. Proxy retries exhausted.")
+                        break
                     print(f"Proxy WebSocket error: {e}. Reconnecting in {reconnect_delay} seconds...")
-                    await asyncio.sleep(reconnect_delay)
+                await asyncio.sleep(reconnect_delay)
         finally:
             self.proxy_connected = False
 

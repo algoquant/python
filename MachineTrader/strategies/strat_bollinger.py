@@ -208,7 +208,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from calc_ema_class import EMACalculator
+from calc_ema import EMACalculator
 from MachineTrader.markets import Markets
 from MachineTrader.helpers.setup_strat import strategy_dollar_vol_floor
 
@@ -327,7 +327,7 @@ class BollingerState:
         )
 
         volume_last = float(bar.get("v", bar.get("volume", 1.0)) or 1.0)
-        zscore, ema_price, volatility = self.emac.calc_zscorew(
+        zscore, price_ema, volatility = self.emac.calc_zscorew(
             price_last,
             alpha,
             volume_last,
@@ -384,7 +384,7 @@ class BollingerState:
         self.indicators.update(
             {
                 "price": price_last,
-                "ema": float(ema_price),
+                "ema": float(price_ema),
                 "volatility": float(volatility),
                 "zscore": float(zscore),
                 "position": current_position,
@@ -428,7 +428,7 @@ class BollingerState:
                         "take_profit_factor": float(take_profit_factor),
                         "minute": context.minute_key,
                         "price": price_last,
-                        "ema": float(ema_price),
+                        "ema": float(price_ema),
                         "volatility": float(volatility),
                         "zscore": float(zscore),
                         "position": current_position,
@@ -467,7 +467,7 @@ class BollingerState:
                         "risk_premium": float(risk_premium),
                         "minute": context.minute_key,
                         "price": price_last,
-                        "ema": float(ema_price),
+                        "ema": float(price_ema),
                         "volatility": float(volatility),
                         "adjustment": float(adjustment),
                         "limit_step": float(step_size),

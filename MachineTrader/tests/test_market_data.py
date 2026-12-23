@@ -939,6 +939,134 @@ class MarketDataFeedTests(unittest.TestCase):
 
             asyncio.run(exercise())
 
+    def test_proxy_restarts_after_disconnect_and_retries_failed_reconnection(self):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "live_data_proxy.py"
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.env"
+            config.write_text(
+                f"DATA_DIR_NAME={directory}\nSTRATEGY_SYMBOLS=SPY\n"
+                "ALPACA_TRADE_KEY=file-key\nALPACA_TRADE_SECRET=file-secret\n"
+            )
+            with patch("sys.argv", [str(script), "--config_file", str(config)]):
+                namespace = runpy.run_path(str(script))
+            main = namespace["main"]
+            state = main.__globals__
+
+            def connection_with_messages(messages):
+                socket = Mock()
+                socket.recv = AsyncMock(side_effect=messages)
+                socket.send = AsyncMock()
+                connection = MagicMock()
+                connection.__aenter__ = AsyncMock(return_value=socket)
+                connection.__aexit__ = AsyncMock(return_value=False)
+                return connection, socket
+
+            banner = '[{"T":"success","msg":"connected"}]'
+            auth = '[{"T":"success","msg":"authenticated"}]'
+            subscription = '[{"T":"subscription","bars":["SPY"]}]'
+            first, _ = connection_with_messages([
+                banner, auth, subscription, websockets.ConnectionClosedError(None, None),
+            ])
+            second, recovered_socket = connection_with_messages([
+                banner, auth, subscription,
+                '{"T":"b","S":"SPY","t":"2026-12-22T20:00:00Z","c":100.0}',
+                asyncio.CancelledError(),
+            ])
+
+            async def exercise():
+                servers = []
+
+                async def serve(*args, **kwargs):
+                    closed = asyncio.Event()
+                    server = Mock()
+                    server.wait_closed = AsyncMock(side_effect=closed.wait)
+                    server.close = Mock(side_effect=closed.set)
+                    servers.append(server)
+                    return server
+
+                async def heartbeat():
+                    await asyncio.Event().wait()
+
+                reload_result = types.SimpleNamespace(
+                    env_values=state["env_values"], env_file_signature=None,
+                    symbols=["SPY"], schedule=(state["PROXY_START_TIME"], state["PROXY_END_TIME"]),
+                    symbols_changed=False,
+                )
+                clear = Mock(wraps=state["_clear_stale_market_data"])
+                with patch.dict(state, {
+                    "acquire_proxy_lock": Mock(),
+                    "proxy_heartbeat_loop": heartbeat,
+                    "proxy_schedule_status": Mock(return_value=(True, "active")),
+                    "reload_proxy_configuration": Mock(return_value=reload_result),
+                    "_append_completed_bars_to_csv": Mock(),
+                    "_log_proxy_error": Mock(),
+                    "_clear_stale_market_data": clear,
+                }), patch.object(namespace["websockets"], "serve", side_effect=serve), \
+                        patch.object(namespace["websockets"], "connect", new=AsyncMock(
+                            side_effect=[first, OSError("offline"), second],
+                        )) as connect, \
+                        patch.object(namespace["websockets"], "broadcast") as broadcast, \
+                        patch.object(namespace["asyncio"], "sleep", new_callable=AsyncMock) as sleep, \
+                        patch("builtins.print"):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await main()
+                self.assertEqual(connect.await_count, 3)
+                self.assertEqual(sleep.await_args_list, [unittest.mock.call(60)] * 2)
+                self.assertEqual(clear.call_count, 2)
+                self.assertEqual(len(servers), 3)
+                for server in servers:
+                    server.close.assert_called_once()
+                self.assertEqual(recovered_socket.send.await_count, 2)
+                self.assertEqual(json.loads(broadcast.call_args.args[1])[0]["c"], 100.0)
+
+            asyncio.run(exercise())
+
+    def test_proxy_does_not_retry_authentication_failure_after_disconnect(self):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "live_data_proxy.py"
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.env"
+            config.write_text(
+                f"DATA_DIR_NAME={directory}\nSTRATEGY_SYMBOLS=SPY\n"
+                "ALPACA_TRADE_KEY=file-key\nALPACA_TRADE_SECRET=file-secret\n"
+            )
+            with patch("sys.argv", [str(script), "--config_file", str(config)]):
+                namespace = runpy.run_path(str(script))
+            main = namespace["main"]
+            runner = AsyncMock(side_effect=[
+                namespace["ProxyStreamDisconnected"]("closed"),
+                MarketDataError("authentication rejected"),
+            ])
+            with patch.dict(main.__globals__, {
+                "acquire_proxy_lock": Mock(),
+                "_run_proxy_server": runner,
+                "_clear_stale_market_data": Mock(),
+            }), patch.object(namespace["asyncio"], "sleep", new_callable=AsyncMock) as sleep, \
+                    patch("builtins.print"):
+                with self.assertRaisesRegex(MarketDataError, "authentication rejected"):
+                    asyncio.run(main())
+            self.assertEqual(runner.await_count, 2)
+            sleep.assert_awaited_once_with(60)
+
+    def test_proxy_initial_connection_failure_remains_fatal(self):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "live_data_proxy.py"
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.env"
+            config.write_text(
+                f"DATA_DIR_NAME={directory}\nSTRATEGY_SYMBOLS=SPY\n"
+                "ALPACA_TRADE_KEY=file-key\nALPACA_TRADE_SECRET=file-secret\n"
+            )
+            with patch("sys.argv", [str(script), "--config_file", str(config)]):
+                namespace = runpy.run_path(str(script))
+            main = namespace["main"]
+            runner = AsyncMock(side_effect=namespace["ProxyConnectionFailure"]("offline"))
+            with patch.dict(main.__globals__, {
+                "acquire_proxy_lock": Mock(), "_run_proxy_server": runner,
+            }), patch.object(namespace["asyncio"], "sleep", new_callable=AsyncMock) as sleep:
+                with self.assertRaisesRegex(MarketDataError, "offline"):
+                    asyncio.run(main())
+            runner.assert_awaited_once()
+            sleep.assert_not_awaited()
+
     def test_live_prices_uses_config_file_for_credentials_and_feed(self):
         script = Path(__file__).resolve().parents[1] / "scripts" / "get_live_prices.py"
         with tempfile.TemporaryDirectory() as directory:
@@ -2964,6 +3092,243 @@ class OptionSubmissionTests(unittest.TestCase):
             submit_option_order_once(client, request, record_event=record)
         client.submit_order.assert_called_once()
         self.assertEqual(record.call_args.args[0], "error")
+
+
+class StrategyProxyReconnectTests(unittest.TestCase):
+    def test_driver_waits_one_minute_after_proxy_error_or_clean_close(self):
+        from MachineTrader.helpers import master_driver_core
+
+        for clean_close in (False, True):
+            with self.subTest(clean_close=clean_close):
+                driver = object.__new__(master_driver_core.MasterDriver)
+                driver.preflight_confirmation_fanout = AsyncMock(return_value=True)
+                driver.preflight_proxy = AsyncMock()
+                driver._confirmation_listener_loop = AsyncMock()
+                driver._heartbeat_loop = AsyncMock()
+                driver._proxy_ws_connect_kwargs = Mock(return_value={})
+                driver.strategy_params = {}
+                driver.data_proxy_url = "ws://localhost:8765"
+                driver.confirmation_proxy_url = "ws://localhost:8766"
+                driver.symbols = ["SPY"]
+                driver._minute_process_chain_task = None
+
+                connection = MagicMock()
+                if clean_close:
+                    socket = MagicMock()
+                    socket.__aiter__.return_value = []
+                    connection.__aenter__ = AsyncMock(return_value=socket)
+                else:
+                    connection.__aenter__ = AsyncMock(side_effect=OSError("proxy unavailable"))
+                connection.__aexit__ = AsyncMock(return_value=False)
+                with patch.object(master_driver_core.websockets, "connect", return_value=connection) as connect, \
+                        patch.object(master_driver_core.asyncio, "sleep", new_callable=AsyncMock,
+                                     side_effect=asyncio.CancelledError) as sleep, \
+                        patch.object(master_driver_core, "print") as printed:
+                    with self.assertRaises(asyncio.CancelledError):
+                        asyncio.run(driver._run_live_stream())
+                connect.assert_called_once()
+                sleep.assert_awaited_once_with(60)
+                self.assertIsNone(driver._proxy_stream_connected_at)
+                self.assertTrue(any("Reconnecting in 60s" in str(call) for call in printed.call_args_list))
+
+    def test_standalone_sdk_waits_one_minute_before_proxy_retry_and_preserves_fallback(self):
+        from MachineTrader.helpers.alpacasdk import AlpacAPI
+
+        sdk = types.SimpleNamespace(proxy_connected=False, run_direct_stream=AsyncMock())
+        on_fallback = Mock()
+        with patch("websockets.connect", side_effect=OSError("proxy unavailable")) as connect, \
+                patch("asyncio.sleep", new_callable=AsyncMock) as sleep, \
+                patch("builtins.print"):
+            asyncio.run(AlpacAPI.connect_proxy_stream(
+                sdk, "SPY", AsyncMock(), data_proxy_url="ws://localhost:8765",
+                on_fallback_direct=on_fallback,
+            ))
+        self.assertEqual(connect.call_count, 3)
+        self.assertEqual(sleep.await_args_list, [unittest.mock.call(60)] * 2)
+        self.assertFalse(sdk.proxy_connected)
+        on_fallback.assert_called_once_with()
+        sdk.run_direct_stream.assert_awaited_once()
+
+    def test_standalone_sdk_waits_after_clean_proxy_close(self):
+        from MachineTrader.helpers.alpacasdk import AlpacAPI
+
+        sdk = types.SimpleNamespace(proxy_connected=False, run_direct_stream=AsyncMock())
+        socket = MagicMock()
+        socket.__aiter__.return_value = []
+        connection = MagicMock()
+        connection.__aenter__ = AsyncMock(return_value=socket)
+        connection.__aexit__ = AsyncMock(return_value=False)
+        with patch("websockets.connect", return_value=connection), \
+                patch("asyncio.sleep", new_callable=AsyncMock, side_effect=asyncio.CancelledError) as sleep, \
+                patch("builtins.print"):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(AlpacAPI.connect_proxy_stream(sdk, "SPY", AsyncMock()))
+        sleep.assert_awaited_once_with(60)
+        self.assertFalse(sdk.proxy_connected)
+        sdk.run_direct_stream.assert_not_awaited()
+
+
+class StrategyIndicatorCsvTests(unittest.TestCase):
+    def test_combines_metrics_and_appends_when_symbols_or_day_change(self):
+        from MachineTrader.helpers.file_handlers import append_strategy_symbol_indicator_csvs
+
+        with tempfile.TemporaryDirectory() as directory:
+            owner = types.SimpleNamespace(strategy_params={"strategy_name": "Ratchet", "log_dir_name": directory})
+            path = append_strategy_symbol_indicator_csvs(
+                owner,
+                minute_bars={"SPY": {"t": "2026-12-22T15:00:00Z"}},
+                zscores_by_symbol={"SPY": 1.25, "QQQ": None},
+                ema_by_symbol={"SPY": 100.5, "QQQ": None},
+                volatility_by_symbol={"SPY": 0.125, "QQQ": None},
+                symbol_order=["SPY", "QQQ"],
+            )
+            self.assertEqual(Path(path), Path(directory) / "Ratchet_ema.csv")
+            self.assertEqual(
+                append_strategy_symbol_indicator_csvs(
+                    owner,
+                    minute_bars={"IWM": {"t": "2026-12-23T15:00:00Z"}},
+                    zscores_by_symbol={"IWM": -2.0},
+                    ema_by_symbol={"IWM": 200.0},
+                ),
+                path,
+            )
+            with open(path, newline="", encoding="utf-8") as handle:
+                reader = csv.DictReader(handle)
+                self.assertEqual(reader.fieldnames, ["timestamp", "symbol", "zscore", "ema", "volatility"])
+                rows = list(reader)
+            self.assertEqual(rows, [
+                {"timestamp": "2026-12-22 10:00:00", "symbol": "QQQ", "zscore": "NA", "ema": "NA", "volatility": "NA"},
+                {"timestamp": "2026-12-22 10:00:00", "symbol": "SPY", "zscore": "1.250000", "ema": "100.500000", "volatility": "0.125000"},
+                {"timestamp": "2026-12-23 10:00:00", "symbol": "IWM", "zscore": "-2.000000", "ema": "200.000000", "volatility": "NA"},
+            ])
+            self.assertEqual(list(Path(directory).iterdir()), [Path(path)])
+
+    def test_disabled_or_missing_timestamp_does_not_create_file(self):
+        from MachineTrader.helpers.file_handlers import append_strategy_symbol_indicator_csvs
+
+        with tempfile.TemporaryDirectory() as directory:
+            owner = types.SimpleNamespace(strategy_params={
+                "strategy_name": "Ratchet", "log_dir_name": directory, "disable_live_reporting": True,
+            })
+            self.assertEqual(append_strategy_symbol_indicator_csvs(
+                owner, minute_bars={"SPY": {"t": "2026-12-22T15:00:00Z"}},
+                zscores_by_symbol={"SPY": 1.0},
+            ), "")
+            owner.strategy_params["disable_live_reporting"] = False
+            self.assertEqual(append_strategy_symbol_indicator_csvs(
+                owner, minute_bars={"SPY": {"t": "invalid"}}, zscores_by_symbol={"SPY": 1.0},
+            ), "")
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_incompatible_existing_file_is_not_overwritten(self):
+        from MachineTrader.helpers.file_handlers import append_strategy_symbol_indicator_csvs
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Ratchet_ema.csv"
+            original = "timestamp,SPY\n2026-12-22 10:00:00,100\n"
+            path.write_text(original, encoding="utf-8")
+            owner = types.SimpleNamespace(strategy_params={"strategy_name": "Ratchet", "log_dir_name": directory})
+            with self.assertRaisesRegex(ValueError, "Incompatible indicator CSV header"):
+                append_strategy_symbol_indicator_csvs(
+                    owner, minute_bars={"SPY": {"t": "2026-12-22T15:00:00Z"}},
+                    zscores_by_symbol={"SPY": 1.0},
+                )
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_ratchet_callback_writes_combined_indicators(self):
+        from MachineTrader.strategies import strat_ratchet_single
+
+        with tempfile.TemporaryDirectory() as directory:
+            context = types.SimpleNamespace(
+                strategy_params={"strategy_name": "Ratchet", "log_dir_name": directory, "strategy_symbols": ["SPY"]},
+                minute_bars={"SPY": {"t": "2026-12-22T15:00:00Z", "c": 100.0}},
+            )
+            state = Mock()
+            state.indicators = {"zscore": 1.25, "ema": 99.5, "volatility": 0.75}
+            with patch.dict(strat_ratchet_single._STATE_BY_SYMBOL, {"SPY": state}, clear=True):
+                strat_ratchet_single.call_back(context)
+            state.on_minute.assert_called_once_with(context)
+            with (Path(directory) / "Ratchet_ema.csv").open(newline="", encoding="utf-8") as handle:
+                self.assertEqual(list(csv.DictReader(handle)), [{
+                    "timestamp": "2026-12-22 10:00:00", "symbol": "SPY",
+                    "zscore": "1.250000", "ema": "99.500000", "volatility": "0.750000",
+                }])
+
+
+class RatchetHeartbeatTests(unittest.TestCase):
+    def make_driver(self, strategy_function):
+        from MachineTrader.helpers.master_driver_core import MasterDriver
+
+        driver = object.__new__(MasterDriver)
+        driver.strategy_functions = [strategy_function]
+        driver.symbols = ["SPY"]
+        driver.required_symbols = {"SPY"}
+        driver.latest_symbol_prices = {"SPY": 100.0}
+        driver.latest_symbol_timestamps = {}
+        driver.trading_client = None
+        driver._last_heartbeat_emitted_at = None
+        driver._local_realized_pnl_by_symbol = {}
+        driver._processing_minute_key = None
+        driver._reload_strategy_params_from_env = Mock()
+        driver._recent_broker_response_messages_text = Mock(return_value="none")
+        driver._append_message_csv = Mock()
+        driver._persist_position_queue_file = Mock()
+        driver._extract_symbol_indicators = Mock(return_value={
+            "zscore": 1.25,
+            "ema": 99.5,
+            "volatility": 0.75,
+        })
+        return driver
+
+    def emit_heartbeat(self, driver):
+        from MachineTrader.helpers import master_driver_core
+
+        with patch.object(
+            master_driver_core._reporting_helpers,
+            "compute_symbol_pnl_maps",
+            return_value=({}, {}, {}, 0.0, 0.0),
+        ), patch("builtins.print") as printed:
+            driver._emit_heartbeat(
+                minute_text="2026-12-23 10:00:00",
+                merged_local_queue={},
+                unrealized_by_symbol={},
+                realized_local_num=0.0,
+                emit_none_price=False,
+            )
+        heartbeat_call = next(call for call in printed.call_args_list if call.args and call.args[0] == "💓 ")
+        return heartbeat_call.args[1], driver._append_message_csv.call_args.args[1]
+
+    def test_ratchet_heartbeat_includes_latest_indicators_in_print_and_csv(self):
+        from MachineTrader.strategies import strat_ratchet_single
+        from MachineTrader.helpers.master_driver_core import MasterDriver
+
+        driver = self.make_driver(strat_ratchet_single.call_back)
+        driver._extract_symbol_indicators = MasterDriver._extract_symbol_indicators.__get__(driver)
+        driver.latest_execution_hints = {
+            "SPY": {"zscore": -1.0, "ema": 90.0, "volatility": 10.0},
+        }
+        with patch.dict(
+            strat_ratchet_single._STATE_BY_SYMBOL,
+            {"SPY": types.SimpleNamespace(indicators={"zscore": 1.25, "ema": 99.5, "volatility": 0.75})},
+        ):
+            message, row = self.emit_heartbeat(driver)
+        for key, printed_value, csv_value in (
+            ("zscore", "1.25", "1.250000"),
+            ("price_ema", "99.50", "99.500000"),
+            ("return_vol", "0.75", "0.750000"),
+        ):
+            with self.subTest(key=key):
+                self.assertIn(f"{key}={printed_value}", message)
+                self.assertEqual(row[key], csv_value)
+
+    def test_other_strategy_heartbeat_format_is_unchanged(self):
+        driver = self.make_driver(lambda context: None)
+        message, row = self.emit_heartbeat(driver)
+        self.assertNotIn("zscore=", message)
+        self.assertNotIn("price_ema=", message)
+        self.assertNotIn("return_vol=", message)
+        self.assertNotIn("zscore", row)
+        driver._extract_symbol_indicators.assert_not_called()
 
 
 if __name__ == "__main__":

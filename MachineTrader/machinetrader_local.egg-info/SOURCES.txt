@@ -16,7 +16,7 @@ helpers/backtest_sim.py
 helpers/blotter_fills.py
 helpers/blotter_orders.py
 helpers/broker_orders.py
-helpers/calc_ema_class.py
+helpers/calc_ema.py
 helpers/calc_pnls.py
 helpers/common_driver.py
 helpers/confirmation_stream.py

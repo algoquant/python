@@ -31,6 +31,7 @@ from MachineTrader.helpers.parse_args import (
     resolve_script_symbol,
 )
 from MachineTrader.helpers.alpacasdk import AlpacAPI
+from MachineTrader.helpers.file_handlers import validate_csv_header
 from MachineTrader.helpers.market_data import add_feed_argument, require_positive_price, resolve_data_feed, resolve_iex_data_credentials, stop_on_market_data_error
 
 parser = create_script_arg_parser(description="Calculate EMA prices from streaming stock ticks.")
@@ -200,10 +201,11 @@ price_dict = {
     "symbol": symbol,
     "price": new_price,
     "trade_size": trade_size,
-    "ema_price": price_ema,
+    "price_ema": price_ema,
     "volatility": price_vol,
 }
 price_frame = pd.DataFrame([price_dict])
+validate_csv_header(data_file, list(price_dict))
 
 
 
@@ -221,13 +223,13 @@ def plot_ema(price_frame, control_params, file_names):
     price_frame["timestamp"] = pd.to_datetime(price_frame["timestamp"])
     # Add upper and lower Bollinger Bands to the price frame
     bollinger_width = control_params["bollinger_width"]
-    price_frame["upper_band"] = price_frame["ema_price"] + bollinger_width * price_frame["volatility"]
-    price_frame["lower_band"] = price_frame["ema_price"] - bollinger_width * price_frame["volatility"]
+    price_frame["upper_band"] = price_frame["price_ema"] + bollinger_width * price_frame["volatility"]
+    price_frame["lower_band"] = price_frame["price_ema"] - bollinger_width * price_frame["volatility"]
     
     # Plot the EMA price and the Bollinger Bands
     plt.figure(figsize=(20, 12))
     plt.plot(price_frame["timestamp"], price_frame["price"], label="Price", color="blue")
-    plt.plot(price_frame["timestamp"], price_frame["ema_price"], label="EMA Price", color="red")
+    plt.plot(price_frame["timestamp"], price_frame["price_ema"], label="EMA Price", color="red")
     plt.plot(price_frame["timestamp"], price_frame["upper_band"], label=f"Upper + {bollinger_width} STDV", color="orange", linestyle='--')
     plt.plot(price_frame["timestamp"], price_frame["lower_band"], label=f"Lower - {bollinger_width} STDV", color="orange", linestyle='--')
     plt.title(file_names["plot_title"], fontsize=20)
@@ -286,7 +288,7 @@ def calc_ema(new_price, trade_size, time_stamp, price_frame):
                 "symbol": symbol,
                 "price": new_price,
                 "trade_size": trade_size,
-                "ema_price": price_ema,
+                "price_ema": price_ema,
                 "volatility": price_vol,
             }
             single_frame = pd.DataFrame([price_dict])

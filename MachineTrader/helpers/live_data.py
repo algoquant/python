@@ -20,6 +20,7 @@ from .setup_strat import get_env_text, read_env_file_if_changed
 from .timestamp_utils import coerce_market_datetime_ny
 
 NY_TZ = ZoneInfo("America/New_York")
+PROXY_RECONNECT_DELAY_SECONDS = 60
 
 
 def resolve_proxy_schedule_from_env(env_values: dict[str, Any]) -> tuple[dtime, dtime]:
@@ -630,6 +631,7 @@ def latest_alpaca_market_data_with_feed_fallback(
 
 __all__ = [
     "NY_TZ",
+    "PROXY_RECONNECT_DELAY_SECONDS",
     "resolve_proxy_schedule_from_env",
     "resolve_data_proxy_port",
     "ProxyReloadResult",

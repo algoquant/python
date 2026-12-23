@@ -28,7 +28,7 @@ Trading Logic
 2. Indicator computation - each minute uses
     calc_zscore_price_return_weighted() with alpha fixed at 0.999.
 3. Reference price behavior:
-        - If bars are available before start_time, reference_price tracks ema_price
+        - If bars are available before start_time, reference_price tracks price_ema
             during [09:30, start_time), then freezes for trading.
         - If the first available bar for the day arrives at/after start_time,
             reference_price is initialized once from that bar's VWAP and then frozen.
@@ -76,7 +76,7 @@ from pathlib import Path
 from typing import Any
 
 import MachineTrader.helpers.file_handlers as _file_handlers
-from MachineTrader.helpers.calc_ema_class import EMACalculator
+from MachineTrader.helpers.calc_ema import EMACalculator
 from MachineTrader.helpers.driver_common import (
     NY_TZ as _NY_TZ,
     cap_target_position as _cap_target_position,
@@ -191,7 +191,7 @@ class TanakaState:
         )
 
         volume_last = float(bar.get("v", bar.get("volume", 1.0)) or 1.0)
-        zscore, ema_price, return_vol = self.emac.calc_zscore_price_return_weighted(
+        zscore, price_ema, return_vol = self.emac.calc_zscore_price_return_weighted(
             price_last,
             alpha,
             volume_last,
@@ -219,13 +219,13 @@ class TanakaState:
             strategy_log(
                 "🛌 ",
                 f"[strat_tanaka] symbol={self.symbol} idle before market open {market_open_time_str}; indicators only: "
-                f"price={float(price_last):.6f} ema_price={float(ema_price):.6f} zscore={float(zscore):.6f} volatility={float(return_vol):.6f}. "
+                f"price={float(price_last):.6f} price_ema={float(price_ema):.6f} zscore={float(zscore):.6f} volatility={float(return_vol):.6f}. "
                 "No trade orders before market open.",
             )
             self.indicators.update(
                 {
                     "price": price_last,
-                    "ema": float(ema_price),
+                    "ema": float(price_ema),
                     "volatility": float(return_vol),
                     "zscore": float(zscore),
                     "market_open_waiting": True,
@@ -238,7 +238,7 @@ class TanakaState:
 
         # Keep reference anchored to the final EMA before start_time.
         if bar_minutes < start_minutes:
-            self.reference_price = float(ema_price)
+            self.reference_price = float(price_ema)
         elif self.reference_price is None:
             # Fallback when first seen bar is already at/after start_time.
             self.reference_price = float(vwap_last)
@@ -253,7 +253,7 @@ class TanakaState:
         strategy_log(
             "📊 ",
             f"[strat_tanaka] symbol={self.symbol} price={float(price_last):.6f} "
-            f"reference={float(reference_price):.6f} ema_price={float(ema_price):.6f} "
+            f"reference={float(reference_price):.6f} price_ema={float(price_ema):.6f} "
             f"zscore={float(zscore):.6f} volatility={float(return_vol):.6f}",
         )
 
@@ -267,7 +267,7 @@ class TanakaState:
             strategy_log(
                 "🛌 ",
                 f"[strat_tanaka] symbol={self.symbol} {gate_reason}; "
-                f"indicators only: price={float(price_last):.6f} reference={float(reference_price):.6f} ema_price={float(ema_price):.6f} "
+                f"indicators only: price={float(price_last):.6f} reference={float(reference_price):.6f} price_ema={float(price_ema):.6f} "
                 f"zscore={float(zscore):.6f} volatility={float(return_vol):.6f}. No trade orders outside the trading window.",
             )
             self.indicators.update(
@@ -275,7 +275,7 @@ class TanakaState:
                     "price": price_last,
                     "last_return": float(self.indicators.get("last_return", 0.0) or 0.0),
                     "last_return_sign": int(self.indicators.get("last_return_sign", 0) or 0),
-                    "ema": float(ema_price),
+                    "ema": float(price_ema),
                     "volatility": float(return_vol),
                     "zscore": float(zscore),
                     "reference_price": float(reference_price),
@@ -381,7 +381,7 @@ class TanakaState:
                 "price": price_last,
                 "last_return": float(current_return),
                 "last_return_sign": current_return_sign,
-                "ema": float(ema_price),
+                "ema": float(price_ema),
                 "volatility": float(return_vol),
                 "zscore": float(zscore),
                 "reference_price": float(reference_price),
@@ -423,7 +423,7 @@ class TanakaState:
                     "price": price_last,
                     "reference_price": float(reference_price),
                     "reference_vwap_count": int(self.reference_vwap_count),
-                    "ema": float(ema_price),
+                    "ema": float(price_ema),
                     "volatility": float(return_vol),
                     "zscore": float(zscore),
                     "risk_premium": float(effective_risk_premium),

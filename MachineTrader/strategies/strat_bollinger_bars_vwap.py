@@ -126,7 +126,7 @@ pending_order_ids = []  # List to track all pending limit order IDs
 # Track cumulative filled quantity per order so partial fills are applied incrementally once.
 order_filled_qty = {}
 # Initialize persistent EMA and variance state variables
-ema_price = None  # Persistent EMA price between calls
+price_ema = None  # Persistent EMA price between calls
 price_var = None  # Persistent price variance between calls
 alpha1 = None  # Persistent alpha coefficient (1 - alpha)
 alpha_squared = None  # Persistent alpha squared
@@ -148,7 +148,7 @@ def calc_zscore(price, alpha):
     Returns:
         float: Z-score of current price relative to EMA
     """
-    global ema_price, price_var, alpha1, alpha_squared, alpha2
+    global price_ema, price_var, alpha1, alpha_squared, alpha2
     dollar_vol_floor = _dollar_vol_floor(price, vol_floor)
     
     # Initialize persistent coefficients on first call
@@ -158,18 +158,18 @@ def calc_zscore(price, alpha):
         alpha2 = alpha * alpha1  # alpha * (1 - alpha)
         print(f"Initialized persistent coefficients: alpha={alpha}, alpha1={alpha1}, alpha_squared={alpha_squared}, alpha2={alpha2}")
     
-    if ema_price is None:
+    if price_ema is None:
         # Initialize EMA and variance with first price
-        ema_price = price
+        price_ema = price
         price_var = dollar_vol_floor * dollar_vol_floor
-        print(f"Initialized EMA with first price: {ema_price:.2f}, initial variance: {price_var:.6f}")
+        print(f"Initialized EMA with first price: {price_ema:.2f}, initial variance: {price_var:.6f}")
         zscore = 0.0  # First price has zero z-score
     else:
         # Update EMA: EMA = alpha * previous_EMA + (1 - alpha) * current_price
-        ema_price = alpha * ema_price + alpha1 * price
+        price_ema = alpha * price_ema + alpha1 * price
         
         # Calculate price deviation from EMA
-        price_deviation = price - ema_price
+        price_deviation = price - price_ema
         
         # Update variance using exponential smoothing
         # Var = alpha^2 * previous_Var + alpha * (1 - alpha) * (price - EMA)^2
@@ -182,7 +182,7 @@ def calc_zscore(price, alpha):
         price_vol_current = (price_var ** 0.5)  # Standard deviation from variance
         zscore = price_deviation / price_vol_current
     
-    return zscore, ema_price, price_vol_current if 'price_vol_current' in locals() else dollar_vol_floor
+    return zscore, price_ema, price_vol_current if 'price_vol_current' in locals() else dollar_vol_floor
 
 # End of calc_zscore function
 

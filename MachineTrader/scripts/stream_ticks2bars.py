@@ -31,6 +31,7 @@ from MachineTrader.helpers.parse_args import (
     resolve_script_symbol,
 )
 from MachineTrader.helpers.alpacasdk import AlpacAPI
+from MachineTrader.helpers.file_handlers import validate_csv_header
 from MachineTrader.helpers.market_data import add_feed_argument, require_positive_price, resolve_data_feed, resolve_iex_data_credentials, stop_on_market_data_error
 
 parser = create_script_arg_parser(description="Aggregate streaming stock ticks into bars.")
@@ -213,11 +214,12 @@ price_dict = {
     "close": new_price,
     "vwap": trade_size * new_price,
     "volume": trade_size,
-    "ema_price": new_price,
+    "price_ema": new_price,
     "volatility": sqrt(price_var_min),
     "num_ticks": 1,
 }
 bar_frame = pd.DataFrame([price_dict])
+validate_csv_header(data_file, list(price_dict))
 
 
 # --------- Create the utility functions --------
@@ -229,13 +231,13 @@ def plot_ema(bar_frame, control_params, file_names):
     bar_frame["timestamp"] = pd.to_datetime(bar_frame["timestamp"])
     # Add upper and lower Bollinger Bands to the price frame
     bollinger_width = control_params["bollinger_width"]
-    bar_frame["upper_band"] = bar_frame["ema_price"] + bollinger_width * bar_frame["volatility"]
-    bar_frame["lower_band"] = bar_frame["ema_price"] - bollinger_width * bar_frame["volatility"]
+    bar_frame["upper_band"] = bar_frame["price_ema"] + bollinger_width * bar_frame["volatility"]
+    bar_frame["lower_band"] = bar_frame["price_ema"] - bollinger_width * bar_frame["volatility"]
     
     # Plot the EMA price and the Bollinger Bands
     plt.figure(figsize=(20, 12))
     plt.plot(bar_frame["timestamp"], bar_frame["close"], label="Price", color="blue")
-    plt.plot(bar_frame["timestamp"], bar_frame["ema_price"], label="EMA Price", color="red")
+    plt.plot(bar_frame["timestamp"], bar_frame["price_ema"], label="EMA Price", color="red")
     plt.plot(bar_frame["timestamp"], bar_frame["upper_band"], label=f"Upper + {bollinger_width} STDV", color="orange", linestyle='--')
     plt.plot(bar_frame["timestamp"], bar_frame["lower_band"], label=f"Lower - {bollinger_width} STDV", color="orange", linestyle='--')
     plt.title(file_names["plot_title"], fontsize=20)
@@ -299,7 +301,7 @@ def calc_bar(new_price, trade_size, time_stamp, bar_frame):
             "close": current_bar["close"],
             "vwap": current_bar["vwap"] / current_bar["volume"] if current_bar["volume"] > 0 else 0,
             "volume": current_bar["volume"],
-            "ema_price": price_ema,
+            "price_ema": price_ema,
             "volatility": sqrt(price_var),
             "num_ticks": current_bar["tick_count"],
         }

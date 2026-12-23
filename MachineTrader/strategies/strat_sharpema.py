@@ -72,7 +72,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import MachineTrader.helpers.file_handlers as _file_handlers
-from MachineTrader.helpers.calc_ema_class import EMACalculator
+from MachineTrader.helpers.calc_ema import EMACalculator
 from MachineTrader.helpers.driver_common import (
     calculate_zscore_target as _calculate_zscore_target,
     cap_target_position as _cap_target_position,
